@@ -1,0 +1,4 @@
+# Used for this project only; the PC's default Rust is untouched.
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]

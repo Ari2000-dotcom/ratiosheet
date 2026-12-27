@@ -1,0 +1,12 @@
+/target
+.env
+.env.*
+Ratio-login.dat
+Ratio-vps-key*
+Ratio-vps-known.txt
+VPS-setup.txt
+Ratio-feed.txt
+Ratio-saved*.txt
+Ratio.exe
+Ratio-old*.exe
+*.log

@@ -1,0 +1,2 @@
+# Tests compare exact bytes: keep line ends as they are.
+* -text
