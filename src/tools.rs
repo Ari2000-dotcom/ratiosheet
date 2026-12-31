@@ -7,7 +7,6 @@ use crate::{
     draw::{Al, Painter, St},
     flow::Kind as Way,
     fmt, grid,
-    login::{self, Status},
     shape::{Look, Op},
     state::{Act, State},
     theme::HUES,
@@ -68,9 +67,6 @@ pub enum Cmd {
     NewTab,
     Sources,
     Users,
-    Shoonya(login::Ask),
-    Details,
-    Vps,
     /// The data feed: its address, connect anew; and the sample prices.
     Feed,
     Again,
@@ -79,6 +75,11 @@ pub enum Cmd {
     Day(i64),
     /// A set of colours.
     Hue(usize),
+    /// The list of glitches: in Notepad, or emptied.
+    ShowGlitches,
+    ClearGlitches,
+    /// A ratio to be typed for the board.
+    AskRatio(usize),
     /// A line that only tells something.
     Nothing,
 }
@@ -117,8 +118,8 @@ pub enum Which {
     Names,
     Forgets,
     Places,
-    Login,
     Feed,
+    Glitches,
     /// Expiries for a cell of Sheet3.
     Days,
     /// Sets of colours.
@@ -143,6 +144,7 @@ pub enum Kinds {
     Code,
     Link,
     Feed,
+    Ratio(usize),
 }
 pub struct Line {
     pub name: &'static str,
@@ -170,6 +172,7 @@ impl Ask {
             Kinds::Code => &["Use format"],
             Kinds::Link => &["Add link"],
             Kinds::Feed => &["Connect"],
+            Kinds::Ratio(_) => &["Add ratio"],
         }
     }
     fn title(&self) -> &'static str {
@@ -181,6 +184,7 @@ impl Ask {
             Kinds::Code => "Own number format",
             Kinds::Link => "Link",
             Kinds::Feed => "Data feed",
+            Kinds::Ratio(_) => "Your own ratio, such as 2:5",
         }
     }
 }
@@ -640,6 +644,9 @@ impl State {
     }
     /// The right button: a menu for what is under the mouse.
     pub fn right(&mut self, at: gpui::Point<gpui::Pixels>) {
+        if self.aside {
+            return;
+        }
         let act = self.find(at);
         let p = self.local(at);
         self.menu = None;
@@ -882,6 +889,26 @@ impl State {
                 }
                 v
             }
+            Which::Glitches => {
+                self.log.new = 0;
+                let n = self.log.list.len();
+                let head = match n {
+                    0 => "No glitch so far: all is well".into(),
+                    1 => "1 glitch".into(),
+                    n => format!("{n} glitches, the newest first"),
+                };
+                let mut v = vec![item(head, "", Cmd::Nothing).on(false)];
+                // Without the year; the whole list is in the file.
+                let one = |g: &crate::glitch::Glitch| {
+                    item(format!("{}   {}", g.when.get(5..).unwrap_or(&g.when), g.text), "", Cmd::Nothing)
+                };
+                let shown = self.log.list.iter().rev().take(100).map(one);
+                v.extend(shown.enumerate().map(|(k, i)| if k == 0 { i.line() } else { i }));
+                let kept = self.log.file.is_some();
+                v.insert(1, item("Open the whole list in Notepad", "", Cmd::ShowGlitches).on(kept).line());
+                v.insert(2, item("Empty the list", "", Cmd::ClearGlitches).on(n > 0));
+                v
+            }
             Which::Feed => {
                 use crate::feed::Status::*;
                 let s = self.feed_status();
@@ -898,41 +925,6 @@ impl State {
                     item("Sample prices", "", Cmd::Sample).tick(self.book.sample && s == None).on(s == None).line(),
                 ]
             }
-            Which::Login => {
-                let own = |a| Cmd::Shoonya(a);
-                let mut v = match &self.login {
-                    Status::On(user) => vec![
-                        item(format!("Logged in as {user}"), "", Cmd::Nothing).on(false),
-                        item("Log out", "", own(login::Ask::Logout)).line(),
-                    ],
-                    Status::Busy => vec![item("Logging in...", "", Cmd::Nothing).on(false)],
-                    s => {
-                        let can = !matches!(s, Status::Empty(_));
-                        vec![
-                            item("Log in now", "", own(login::Ask::Login)).on(can),
-                            item("Log in by hand on Shoonya's page", "", own(login::Ask::ByHand)).on(can),
-                        ]
-                    }
-                };
-                v.push(item("Login details (.env)", "Notepad", Cmd::Details).line());
-                v.push(item("Set up the VPS", "Notepad", Cmd::Vps));
-                v
-            }
-        }
-    }
-    /// News from the login. What the user has to know goes to the bottom line.
-    pub fn login_news(&mut self, s: Status) {
-        match &s {
-            Status::Bad(w) | Status::Away(w) => self.note = Some(w.clone()),
-            Status::On(_) if self.login != s => {
-                self.note = None;
-                self.say = Some("Logged in to Shoonya".into());
-            }
-            _ => {}
-        }
-        self.login = s;
-        if let Some(m) = self.menu.take_if(|m| m.which == Which::Login) {
-            self.open_menu(Which::Login, m.at);
         }
     }
     /// A line of the open menu was chosen.
@@ -1096,6 +1088,10 @@ impl State {
                 }
                 Ok(())
             }
+            Kinds::Ratio(i) => match crate::sheet::ratio(&t[0]) {
+                Some(q) => self.add_ratio(i, q),
+                None => Err("Type a ratio such as 1:4 or 2:5".into()),
+            },
             Kinds::Feed => match &self.home {
                 Some(dir) => crate::feed::set_address(dir, &t[0]).map(|()| {
                     self.feed = Some(crate::feed::Ask::Again);
@@ -1396,29 +1392,6 @@ impl State {
                     _ => self.places_menu(list.iter().take(500).map(one).collect()),
                 }
             }
-            Cmd::Shoonya(_) if self.home.is_none() => done = Err("The login is off with --fresh".into()),
-            Cmd::Shoonya(a) => self.call = Some(a),
-            Cmd::Details => match &self.home {
-                Some(dir) => {
-                    done = crate::env::open(dir);
-                    // A reason why the login failed stays in view while the details are corrected.
-                    if let Status::Bad(w) | Status::Away(w) = &self.login {
-                        self.note = Some(w.clone());
-                    } else if done.is_ok() {
-                        self.say = Some("Fill in .env and save it: Ratio then logs in by itself".into());
-                    }
-                }
-                None => done = Err("The login is off with --fresh".into()),
-            },
-            Cmd::Vps => match &self.home {
-                Some(dir) => {
-                    done = crate::tunnel::set_up(dir);
-                    if done.is_ok() {
-                        self.say = Some("Follow the three steps in Notepad".into());
-                    }
-                }
-                None => done = Err("The login is off with --fresh".into()),
-            },
             Cmd::Feed => {
                 let now = self.home.as_ref().map(|d| crate::feed::address(d)).unwrap_or_default();
                 self.open_ask(Kinds::Feed, vec![("Website", now)], None);
@@ -1428,6 +1401,16 @@ impl State {
                 let on = !self.book.sample;
                 self.book.set_sample(on);
             }
+            Cmd::ShowGlitches => {
+                if let Some(f) = &self.log.file {
+                    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+                    let note = std::path::Path::new(&root).join(r"System32\notepad.exe");
+                    let open = std::process::Command::new(note).arg(f).spawn();
+                    done = open.map(drop).map_err(|e| format!("Notepad could not be opened: {e}"));
+                }
+            }
+            Cmd::ClearGlitches => done = self.log.clear(self.now),
+            Cmd::AskRatio(i) => self.open_ask(Kinds::Ratio(i), vec![("Ratio", String::new())], None),
             Cmd::Hue(n) => self.set_hue(n),
             Cmd::Nothing => {}
         }

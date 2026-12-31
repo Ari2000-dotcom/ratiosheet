@@ -462,6 +462,196 @@ fn ratio_formulas_can_be_changed_and_come_back() {
 }
 
 #[test]
+fn further_ratios_work_like_the_first() {
+    for i in 0..3 {
+        let (mut st, mut own) = (state(), state());
+        for q in [[4, 1], [6, 1], [5, 2], [10, 1]] {
+            st.add_ratio(i, q).unwrap();
+        }
+        // At most six, and none twice.
+        assert!(st.add_ratio(i, [7, 1]).is_err());
+        let all = st.book.blocks[i].qty.clone();
+        assert_eq!(all.len(), 6);
+        let last = 6 + st.book.blocks[i].pairs().len() as u32;
+        let s = st.book.ratio;
+        let c0 = SEEN + i as u32 * WIDE;
+        // Prices of every strike: bid and ask of both legs, going up and down.
+        for r in 7..=last {
+            for k in 0..4 {
+                let n = 40. + f64::from((r * 37 + k * 11) % 23) + f64::from(k) * 0.35;
+                for b in [&mut st.book, &mut own.book] {
+                    put(b, Addr { s, c: c0 - 7 + k, r }, &n.to_string());
+                }
+            }
+        }
+        let mut numbers = 0;
+        for (g, q) in all.iter().enumerate() {
+            // The same ratio in the first place, whose formulas are those of the Excel file.
+            let mut b = own.book.blocks[i].clone();
+            b.qty[0] = *q;
+            own.book.apply(Step::Block(i, b));
+            for r in 5..=last {
+                for k in 0..3 {
+                    let (a, b) = (c0 + 1 + k, c0 + 1 + 3 * g as u32 + k);
+                    let (a, b) = (own.book.get(Addr { s, c: a, r }), st.book.get(Addr { s, c: b, r }));
+                    assert_eq!(a, b, "container {i}, ratio {g}, row {r}, column {k}");
+                    numbers += usize::from(matches!(a, V::Num(_)));
+                }
+            }
+        }
+        assert!(numbers > 250, "container {i}: {numbers}");
+        // Nothing of one container reaches into the next.
+        for j in (0..3).filter(|j| *j != i) {
+            let c = SEEN + j as u32 * WIDE;
+            for (c, r) in (c..c + 7).flat_map(|c| (4..12).map(move |r| (c, r))) {
+                let a = Addr { s, c, r };
+                assert_eq!(st.book.get(a), own.book.get(a));
+            }
+        }
+    }
+}
+
+#[test]
+fn ratios_come_and_go() {
+    let dir = std::env::temp_dir().join(format!("ratio-test-more-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("Ratio-saved.txt");
+    let mut st = State::new(book(), today(), 0, Some(f.clone()));
+    let two = st.book.blocks[1].qty.clone();
+    for q in [[4, 1], [5, 2], [6, 1]] {
+        st.add_ratio(1, q).unwrap();
+    }
+    assert!(st.add_ratio(1, [4, 1]).is_err(), "none stands there twice");
+    (st.more, st.boards) = (true, [false, true, true]);
+    st.save();
+    let mut st = State::new(book(), today(), 0, Some(f));
+    assert_eq!(st.book.blocks[1].qty[2..], [[4, 1], [5, 2], [6, 1]]);
+    assert!(st.more && st.boards == [false, true, true]);
+    // One is taken away: the others move up. The two of the container always stay.
+    let a = Addr { s: st.book.ratio, c: SEEN + WIDE + 13, r: 7 };
+    assert!(!st.book.text(a).is_empty());
+    let has = st.book.blocks[1].qty.clone();
+    (0..3).for_each(|g| st.drop_ratio(1, g));
+    assert_eq!(st.book.blocks[1].qty, [two[0], two[1], [5, 2], [6, 1]]);
+    assert!(st.book.text(a).is_empty(), "nothing is left where the last one stood");
+    press(&mut st, "ctrl-z");
+    assert_eq!(st.book.blocks[1].qty, has);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A power cut while Windows writes may leave a file of zeros: the copy of the last good start stands in.
+#[test]
+fn damaged_settings_are_healed() {
+    let dir = std::env::temp_dir().join(format!("ratio-test-heal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("Ratio-saved.txt");
+    let mut st = State::new(book(), today(), 0, Some(f.clone()));
+    st.add_ratio(0, [4, 1]).unwrap();
+    st.save();
+    std::fs::copy(&f, dir.join("Ratio-saved-copy.txt")).unwrap();
+    std::fs::write(&f, [0u8; 500]).unwrap();
+    let mut st = State::new(book(), today(), 0, Some(f.clone()));
+    assert!(st.healed && st.book.blocks[0].qty.len() == 3);
+    st.save();
+    assert!(std::fs::read_to_string(&f).unwrap().starts_with("Ratio "));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_second_window_has_its_own_place() {
+    let mut st = state();
+    (st.scroll, st.view, st.full) = (30., 500., 2000.);
+    let sel = st.sel;
+    st.new_side();
+    st.turn_over();
+    assert!(st.aside && st.scroll == 0.);
+    (st.view, st.full) = (100., 1000.);
+    st.motion.on = false;
+    press(&mut st, "down down");
+    assert_eq!(st.scroll, 50.);
+    press(&mut st, "end x delete");
+    st.add_ratio(0, [4, 1]).unwrap();
+    st.turn_over();
+    // Its keys neither move nor change anything in the first window. What it added is there for both.
+    assert!(!st.aside && st.scroll == 30. && st.sel == sel && st.typing.is_none());
+    assert_eq!(st.book.blocks[0].qty.len(), 3);
+    st.turn_over();
+    assert_eq!(st.scroll, 900.);
+    st.turn_over();
+}
+
+/// The boxes of the second window change the same settings as those of the first, and leave its selection alone.
+#[test]
+fn the_second_window_has_the_same_boxes() {
+    use crate::{sheet::Field, state::Act};
+    let mut st = state();
+    st.add_ratio(0, [4, 1]).unwrap();
+    st.new_side();
+    let sel = st.sel;
+    st.turn_over();
+    let step = st.book.blocks[0].step;
+    st.hits =
+        vec![([0., 0., 10., 10.], Act::Edit(0, Field::Diff)), ([20., 0., 10., 10.], Act::Edit(0, Field::Qty(2, 0)))];
+    let click = |st: &mut State, x: f32| st.click(gpui::point(gpui::px(x), gpui::px(5.)), 1, false);
+    click(&mut st, 5.);
+    assert!(st.edit.is_some() && st.editing() == Some(0));
+    write(&mut st, "700");
+    press(&mut st, "enter");
+    assert_eq!((st.book.blocks[0].diff, st.book.blocks[0].step, st.sel), (700, step, sel));
+    // Tab goes on to the ratio, and from its last box round to the first.
+    click(&mut st, 5.);
+    press(&mut st, "tab");
+    assert_eq!(st.edit.as_ref().unwrap().field, Field::Qty(2, 0));
+    write(&mut st, "8");
+    press(&mut st, "tab tab");
+    assert_eq!((st.book.blocks[0].qty[2], st.edit.as_ref().unwrap().field), ([8, 1], Field::Script));
+    // A click elsewhere keeps what is complete; the first window never saw the box.
+    click(&mut st, 25.);
+    write(&mut st, "9");
+    st.turn_over();
+    assert!(st.edit.is_none() && st.editing() == Some(0));
+    st.turn_over();
+    click(&mut st, 500.);
+    assert_eq!((st.book.blocks[0].qty[2], st.edit.is_none()), ([9, 1], true));
+    st.turn_over();
+}
+
+/// Hours of prices: what is kept in memory must not grow, and the numbers stay right.
+#[test]
+fn many_hours_of_prices() {
+    let mut st = state();
+    st.add_ratio(1, [4, 1]).unwrap();
+    st.feed_news(vec![crate::feed::News::Set(true), crate::feed::News::Line(0, Ok(()))]);
+    let topics: Vec<String> = st.want.iter().filter(|t| t.contains(":nifty:")).cloned().collect();
+    assert!(topics.len() > 30);
+    let s = st.book.ratio;
+    let mut sizes = vec![];
+    for n in 0..9_000usize {
+        let price = |k: usize| crate::feed::Quote {
+            bid: Some(100. + ((n * 7 + k * 13) % 400) as f64 * 0.05),
+            ask: Some(121. + ((n * 5 + k * 11) % 400) as f64 * 0.05),
+            last: Some(110.),
+            at: 1_800_000_000_000,
+            ..Default::default()
+        };
+        let list = (0..3).map(|k| (n * 3 + k) % topics.len());
+        st.feed_news(list.map(|k| crate::feed::News::Price(topics[k].clone(), price(k))).collect());
+        for (c, r) in (1..10).flat_map(|c| (5..20).map(move |r| (c, r))) {
+            st.book.get(Addr { s, c: SEEN + WIDE + c, r });
+        }
+        if n % 3_000 == 2_999 {
+            sizes.push(st.book.memory());
+        }
+    }
+    assert!(sizes[2] < sizes[0] * 2 + 1000, "{sizes:?}");
+    let shown: Vec<V> = (7..20).map(|r| st.book.get(Addr { s, c: SEEN + WIDE + 7, r })).collect();
+    st.book.changed();
+    let anew: Vec<V> = (7..20).map(|r| st.book.get(Addr { s, c: SEEN + WIDE + 7, r })).collect();
+    assert_eq!(shown, anew);
+    assert!(shown.iter().any(|v| matches!(v, V::Num(_))));
+}
+
+#[test]
 fn changes_are_kept() {
     let dir = std::env::temp_dir().join(format!("ratio-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1227,7 +1417,7 @@ fn rows_glide_from_where_they_were() {
 #[test]
 fn containers_scroll_together() {
     let mut st = state();
-    (st.view, st.full, st.width) = (500., 2000., 600.);
+    (st.view, st.full) = (500., 2000.);
     for x in [100., 900., 1500.] {
         let old = st.scroll;
         st.wheel(gpui::point(gpui::px(x), gpui::px(300.)), 0., -75., false);
@@ -1259,6 +1449,18 @@ fn colours_can_be_read_and_are_kept() {
         list.extend([t.head, t.input, t.best, t.date, t.pair].map(|c| (c[0], c[1], 4.5)));
         list.extend(t.ratio.iter().flat_map(|r| [(r[0], r[1], 4.5), (r[2], r[3], 7.)]));
         list.extend(t.lights.map(|l| (l[0], l[1], 4.5)));
+        list.extend([(t.good, t.pane, 4.5), (t.bad, t.pane, 4.5)]);
+        // Soft marks, as they look on their ground; names of the best values are a little paler than the values.
+        let on = |c: gpui::Hsla, ground: gpui::Hsla| gpui::Hsla::from(gpui::Rgba::from(ground).blend(c.into()));
+        list.extend([0, 1].map(|g| {
+            let l = crate::view::lit(&t, 2);
+            (on(l[0], t.ratio[g][2]), l[1], 4.5)
+        }));
+        let l = crate::view::lit(&t, 2);
+        list.push((on(l[0], t.well), l[1], 4.5));
+        list.push((on(t.low[0], t.best[0]), t.low[1], 4.5));
+        list.push((on(t.focus.opacity(0.14), t.pane), t.focus, 4.5));
+        list.push((on(t.best[1].opacity(0.85), t.best[0]), t.best[0], 4.5));
         for (i, (a, b, want)) in list.into_iter().enumerate() {
             assert!(contrast(a, b) >= want, "{} {i}: {}", h.name, contrast(a, b));
         }

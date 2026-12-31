@@ -2,28 +2,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod arrays;
+mod board;
 mod book;
 mod calc;
 mod chain;
 mod change;
 mod draw;
-mod env;
 mod feed;
 #[cfg(test)]
 mod feed_tests;
 mod flow;
 mod fmt;
 mod funcs;
+mod glitch;
 mod grid;
-mod login;
-#[cfg(test)]
-mod login_tests;
+mod helper;
+mod license;
+mod lock;
 mod money;
 mod motion;
-mod page;
 mod shape;
 mod sheet;
 mod sieve;
+mod start;
 mod state;
 mod stats;
 mod tech;
@@ -32,36 +33,80 @@ mod tests;
 mod theme;
 mod tools;
 mod track;
-mod tunnel;
 mod view;
 
 use book::Book;
 use draw::{Al, Painter, St};
 use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollDelta, ScrollEvent,
-    StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowOptions, canvas, div, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollDelta,
+    ScrollEvent, StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowId, WindowOptions, canvas, div, px, size,
 };
 use motion::Id;
 use sheet::Sheet;
 use state::{Act, State};
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell, RefMut},
     rc::Rc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use theme::Theme;
 
+/// The state while one of the two windows has its turn. The second one's own fields are in place only meanwhile.
+struct Turn<'a> {
+    st: RefMut<'a, State>,
+    side: bool,
+}
+impl std::ops::Deref for Turn<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.st
+    }
+}
+impl std::ops::DerefMut for Turn<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.st
+    }
+}
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if self.side {
+            self.st.turn_over();
+        }
+    }
+}
+fn turn(st: &RefCell<State>, side: bool) -> Turn<'_> {
+    let mut st = st.borrow_mut();
+    if side {
+        st.turn_over();
+    }
+    Turn { st, side }
+}
+
+/// What the two windows know of each other.
+#[derive(Default)]
+struct Links {
+    first: Cell<Option<AnyWindowHandle>>,
+    second: Cell<Option<AnyWindowHandle>>,
+    /// The second one is on its way.
+    opening: Cell<bool>,
+    /// It was asked for by a click, so it comes to the front; at the start of the app it does not.
+    front: Cell<bool>,
+    /// The first window has closed, and with it the app.
+    over: Cell<bool>,
+}
+
 struct Screen {
     st: Rc<RefCell<State>>,
+    /// In the second window: the screen of the first.
+    main: Option<gpui::Entity<Screen>>,
+    links: Rc<Links>,
     focus: FocusHandle,
-    /// Way to the thread that logs in to Shoonya.
-    ask: Option<std::sync::mpsc::Sender<login::Ask>>,
-    /// And to the one that keeps the data feed.
+    /// Way to the thread that keeps the data feed.
     feed: Option<std::sync::mpsc::Sender<feed::Ask>>,
-    /// Title bar button under the mouse: colours, minimise, maximise, close, sample prices, Shoonya.
+    /// Title bar button under the mouse: colours, minimise, maximise, close, sample prices, more ratios.
     bar_hot: Option<u8>,
     /// With --time: when the app began, and every drawing is timed.
     began: Option<Instant>,
@@ -69,31 +114,35 @@ struct Screen {
 
 /// Height of our own title bar.
 const BAR: f32 = 34.;
-/// Width of the Shoonya item in it.
-const SHOONYA: f32 = 162.;
+/// And of the one for what went wrong.
+const GLITCHES: f32 = 112.;
+/// Width of the item for the second window in it.
+const MORE: f32 = 124.;
 /// And of the one for the prices.
 const PRICES: f32 = 150.;
 
 impl Render for Screen {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = {
-            let s = self.st.borrow();
+            let s = self.turn();
             s.motion.begin();
             s.theme()
         };
         let st = self.st.clone();
-        let began = self.began;
+        let (began, side) = (self.began, self.main.is_some());
         let paint = canvas(
             |_, _, _| {},
             move |b, _, w, cx| {
                 let from = Instant::now();
-                let st = &mut *st.borrow_mut();
+                let mut st = turn(&st, side);
+                let st = &mut *st;
                 st.bounds = b;
                 let mouse = st.mouse.map(|p| st.local(p));
                 let mut hits = std::mem::take(&mut st.hits);
                 hits.clear();
                 let mut p = Painter { w, cx, o: b.origin, t, mouse, hits, fade: 1. };
-                view::draw(&mut p, st, f32::from(b.size.width), f32::from(b.size.height));
+                let draw = if side { board::draw } else { view::draw };
+                draw(&mut p, st, f32::from(b.size.width), f32::from(b.size.height));
                 st.hits = p.hits;
                 if st.motion.busy() {
                     w.request_animation_frame();
@@ -104,7 +153,8 @@ impl Render for Screen {
                 }
             },
         );
-        let cursor = match self.st.borrow().hot {
+        let hot = self.turn().hot;
+        let cursor = match hot {
             Some(Act::Edit(..) | Act::Text | Act::Goto | Act::AskLine(_) | Act::SiftDo(sieve::Do::Find)) => {
                 CursorStyle::IBeam
             }
@@ -122,11 +172,16 @@ impl Render for Screen {
                 | Act::AskEnd
                 | Act::Sieve(_)
                 | Act::SiftLine(_)
-                | Act::SiftDo(_),
+                | Act::SiftDo(_)
+                | Act::Open
+                | Act::Board(_)
+                | Act::Toggle(..)
+                | Act::Own(_)
+                | Act::DropRatio(..),
             ) => CursorStyle::PointingHand,
             Some(Act::Cell(s, c, r))
                 if {
-                    let (st, a) = (self.st.borrow(), calc::Addr { s, c, r });
+                    let (st, a) = (self.turn(), calc::Addr { s, c, r });
                     st.links(a) || st.book.pick(a)
                 } =>
             {
@@ -143,7 +198,7 @@ impl Render for Screen {
             .bottom_0()
             .cursor(cursor)
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                let mut s = this.st.borrow_mut();
+                let mut s = this.turn();
                 s.mouse = Some(e.position);
                 if e.pressed_button != Some(MouseButton::Left) {
                     (s.grab, s.fill) = (None, None);
@@ -157,7 +212,7 @@ impl Render for Screen {
             }))
             .on_hover(cx.listener(|this, on: &bool, _, cx| {
                 if !on {
-                    let mut s = this.st.borrow_mut();
+                    let mut s = this.turn();
                     (s.mouse, s.hot) = (None, None);
                     cx.notify();
                 }
@@ -166,7 +221,7 @@ impl Render for Screen {
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, w, cx| {
                     this.focus.focus(w, cx);
-                    let mut s = this.st.borrow_mut();
+                    let mut s = this.turn();
                     s.click(e.position, e.click_count, e.modifiers.shift);
                     this.finish(&mut s, cx);
                 }),
@@ -175,7 +230,7 @@ impl Render for Screen {
                 MouseButton::Right,
                 cx.listener(|this, e: &MouseDownEvent, w, cx| {
                     this.focus.focus(w, cx);
-                    let mut s = this.st.borrow_mut();
+                    let mut s = this.turn();
                     s.right(e.position);
                     this.finish(&mut s, cx);
                 }),
@@ -183,8 +238,8 @@ impl Render for Screen {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    let mut s = this.st.borrow_mut();
-                    if s.drop() {
+                    let mut s = this.turn();
+                    if s.st.drop() {
                         s.save();
                         cx.notify();
                     }
@@ -197,7 +252,7 @@ impl Render for Screen {
                 let smooth = matches!(e.delta, ScrollDelta::Lines(_));
                 // With Shift the wheel goes sideways.
                 let (x, y) = if e.modifiers.shift && x == 0. { (y, 0.) } else { (x, y) };
-                this.st.borrow_mut().wheel(e.position, x, y, smooth);
+                this.turn().wheel(e.position, x, y, smooth);
                 cx.notify();
             }))
             .child(paint.size_full());
@@ -208,7 +263,7 @@ impl Render for Screen {
             .relative()
             .bg(t.bg)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                let mut s = this.st.borrow_mut();
+                let mut s = this.turn();
                 let copied = s.key(e, || cx.read_from_clipboard().and_then(|c| c.text()));
                 if copied.is_some() {
                     s.copied = copied;
@@ -221,6 +276,9 @@ impl Render for Screen {
 }
 
 impl Screen {
+    fn turn(&self) -> Turn<'_> {
+        turn(&self.st, self.main.is_some())
+    }
     /// After a click or key: carries out a waiting command, fills the clipboard, opens a link, saves, draws again.
     fn finish(&self, s: &mut State, cx: &mut Context<Self>) {
         if let Some(c) = s.due.take() {
@@ -232,22 +290,25 @@ impl Screen {
         if let Some(u) = s.web.take() {
             cx.open_url(&u);
         }
-        if let (Some(a), Some(to)) = (s.call.take(), &self.ask) {
-            let _ = to.send(a);
-        }
         s.feed_wants();
         if let (Some(a), Some(to)) = (s.feed.take(), &self.feed) {
             let _ = to.send(a);
         }
         s.save();
         cx.notify();
+        // The first window shows it too, and the second one follows the first.
+        let main = self.main.clone().unwrap_or_else(|| cx.entity());
+        cx.defer(move |cx| {
+            main.update(cx, |_, cx| cx.notify());
+            second_window(&main, cx);
+        });
     }
     /// Name, room to drag the window, the colour switch and the three window buttons. Windows is told which area is
     /// which, so double click, snapping to a side and the snap menu work.
     fn title_bar(&self, w: &Window, cx: &Context<Self>) -> gpui::AnyElement {
         // The title bar follows the colours; with those of Excel it stays dark.
         let t = {
-            let s = self.st.borrow();
+            let s = self.turn();
             if s.hue == theme::hue("Excel") { Theme::get(0) } else { s.theme() }
         };
         let (maximised, active) = (w.is_maximized(), w.is_window_active());
@@ -263,7 +324,7 @@ impl Screen {
         };
         let button = |i: u8, id: &'static str, area: WindowControlArea| {
             let hot = self.bar_hot == Some(i);
-            let k = self.st.borrow().motion.ease(Id::Button(i), f32::from(u8::from(hot)), 0.035, 2.);
+            let k = self.turn().motion.ease(Id::Button(i), f32::from(u8::from(hot)), 0.035, 2.);
             let bg = (k > 0.).then(|| if i == 3 { gpui::rgb(0xb5453c).into() } else { t.raise }.opacity(k));
             let ink: gpui::Hsla = match (hot, i) {
                 (true, 3) => gpui::rgb(0xffffff).into(),
@@ -281,36 +342,78 @@ impl Screen {
             let base = base.child(glyph.size_full());
             if let Some(c) = bg { base.bg(c) } else { base }
         };
-        // Shoonya: a dot with the colour of the state, and a word.
-        let full = f32::from(w.viewport_size().width);
-        let (dot, word) = {
-            use login::Status::*;
-            let c = |v: u32| gpui::Hsla::from(gpui::rgb(v));
-            match &self.st.borrow().login {
-                On(_) => (c(0x57bb6b), "Shoonya: on"),
-                Busy => (t.focus, "Shoonya: logging in"),
-                Empty(_) => (t.dim, "Shoonya: set up"),
-                Off => (t.dim, "Shoonya: off"),
-                Away(_) => (c(0xe0a040), "Shoonya: no internet"),
-                Bad(_) => (c(0xe0685c), "Shoonya: problem"),
-            }
-        };
-        let hot = self.bar_hot == Some(5);
-        let shoonya = canvas(
+        if self.main.is_some() {
+            // The second window has a name, room to drag it, and the buttons.
+            let name = canvas(
+                |_, _, _| {},
+                move |b, _, w, cx| {
+                    let mut p = Painter { w, cx, o: b.origin, t, mouse: None, hits: Vec::new(), fade: 1. };
+                    sign(&mut p, "Ratio - more ratios", active);
+                },
+            );
+            let drag = div().id("name").flex_1().h_full().window_control_area(WindowControlArea::Drag);
+            let bar = div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w_full()
+                .h(px(BAR))
+                .flex()
+                .bg(t.well)
+                .border_b_1()
+                .border_color(t.line);
+            return bar
+                .child(drag.child(name.size_full()))
+                .child(button(1, "minimise", WindowControlArea::Min))
+                .child(button(2, "maximise", WindowControlArea::Max))
+                .child(button(3, "close", WindowControlArea::Close))
+                .into_any_element();
+        }
+        let (hot, new) = (self.bar_hot == Some(6), self.turn().log.new);
+        let glitches = canvas(
             |_, _, _| {},
             move |b, _, w, cx| {
                 let mut p = Painter { w, cx, o: b.origin, t, mouse: None, hits: Vec::new(), fade: 1. };
-                p.round(8., BAR / 2. - 4., 8., 8., 4., dot);
-                p.text(word, 23., 0., BAR, St(13., 500, if hot { t.text } else { t.mid }), Al::L);
+                let c = if hot { t.text } else { t.mid };
+                p.text("Glitches", 10., 0., BAR, St(13., 500, c), Al::L);
+                // How many are new since the list was looked at.
+                let n = if new > 99 { "99+".to_string() } else { new.to_string() };
+                let (bg, ink) =
+                    if new > 0 { (gpui::rgb(0xe0a040).into(), gpui::rgb(0x201808).into()) } else { (t.raise, t.mid) };
+                let nw = (p.width(&n, St(11.5, 700, ink)) + 12.).max(20.);
+                // No number says that there is nothing new.
+                if new > 0 {
+                    p.round(68., BAR / 2. - 9., nw, 18., 4., bg);
+                    p.text(&n, 68. + nw / 2., BAR / 2. - 9., 18., St(11.5, 700, ink), Al::C);
+                }
             },
         );
+        let hot = self.bar_hot == Some(5);
+        let more = canvas(
+            |_, _, _| {},
+            move |b, _, w, cx| {
+                let mut p = Painter { w, cx, o: b.origin, t, mouse: None, hits: Vec::new(), fade: 1. };
+                // The one filled button of the window.
+                let (bg, ink) = (t.focus, t.pane);
+                p.round(4., 5., MORE - 8., BAR - 10., 4., bg);
+                if hot {
+                    p.round(4., 5., MORE - 8., BAR - 10., 4., ink.opacity(0.14));
+                }
+                // Two windows, one behind the other.
+                p.frame(13., 11., 9., 7., 1.5, bg, ink);
+                p.frame(16., 14.5, 9., 7., 1.5, bg, ink);
+                p.text("More ratios", 32., 0., BAR, St(13., 600, ink), Al::L);
+            },
+        );
+        let full = f32::from(w.viewport_size().width);
         // A narrow window has no room for the colour switch.
         let switch = full >= 660.;
-        let right = SHOONYA + PRICES + if switch { 104. } else { 0. } + 3. * 46.;
+        let right = MORE + GLITCHES + PRICES + if switch { 104. } else { 0. } + 3. * 46.;
         let (light, name) = {
             let c = |v: u32| gpui::Hsla::from(gpui::rgb(v));
-            let s = self.st.borrow();
+            let s = self.turn();
             match s.feed_status() {
+                feed::Status::On if s.quiet.is_some() => (c(0xe0a040), "Prices stand still"),
                 feed::Status::On => (c(0x57bb6b), "Live prices: on"),
                 feed::Status::Busy => (t.focus, "Feed: connecting"),
                 feed::Status::Off(_) => (c(0xe0685c), "Feed: problem"),
@@ -342,13 +445,7 @@ impl Screen {
             |_, _, _| {},
             move |b, _, w, cx| {
                 let mut p = Painter { w, cx, o: b.origin, t, mouse: None, hits: Vec::new(), fade: 1. };
-                // The app's sign, as in its icon: 2 : 1.
-                let c = |v: u32| gpui::rgb(v).into();
-                p.round(13., 9., 6., 16., 1.5, c(0x5bb5d6));
-                p.round(22., 18., 6., 7., 1.5, c(0x93bb47));
-                p.round(24., 9.5, 2., 2., 1., t.focus);
-                p.round(24., 13.5, 2., 2., 1., t.focus);
-                p.text("Ratio", 38., 0., BAR, St(13., 600, if active { t.text } else { t.dim }), Al::L);
+                sign(&mut p, "Ratio", active);
             },
         );
         // The tools take what the window has left after the name, some room to drag it, and the buttons.
@@ -375,6 +472,8 @@ impl Screen {
             .h(px(BAR))
             .flex()
             .bg(t.well)
+            .border_b_1()
+            .border_color(t.line)
             .child(
                 div()
                     .id("name")
@@ -389,7 +488,7 @@ impl Screen {
                     .w(px(wide))
                     .h_full()
                     .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
-                        let mut s = this.st.borrow_mut();
+                        let mut s = this.turn();
                         let hot = find(&s, e.position);
                         if hot != s.tool_hot {
                             s.tool_hot = hot;
@@ -398,7 +497,7 @@ impl Screen {
                     }))
                     .on_hover(cx.listener(|this, on: &bool, _, cx| {
                         if !on {
-                            this.st.borrow_mut().tool_hot = None;
+                            this.turn().tool_hot = None;
                             cx.notify();
                         }
                     }))
@@ -406,7 +505,7 @@ impl Screen {
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                             this.focus.focus(w, cx);
-                            let mut s = this.st.borrow_mut();
+                            let mut s = this.turn();
                             if let Some(i) = find(&s, e.position) {
                                 s.tool(i);
                             }
@@ -418,31 +517,47 @@ impl Screen {
             .child(div().id("drag").flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .child(
                 div()
-                    .id("shoonya")
-                    .w(px(SHOONYA))
+                    .id("more")
+                    .w(px(MORE))
                     .h_full()
                     .cursor(CursorStyle::PointingHand)
                     .on_hover(hover(5))
                     .on_mouse_down(
                         MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            // One that is open already comes to the front.
+                            if let Some(w) = this.links.second.get() {
+                                cx.defer(move |cx| drop(w.update(cx, |_, w, _| w.activate_window())));
+                            }
+                            this.links.front.set(true);
+                            let mut s = this.turn();
+                            s.more = true;
+                            this.finish(&mut s, cx);
+                        }),
+                    )
+                    .child(more.size_full()),
+            )
+            .child(
+                div()
+                    .id("glitches")
+                    .w(px(GLITCHES))
+                    .h_full()
+                    .cursor(CursorStyle::PointingHand)
+                    .on_hover(hover(6))
+                    .on_mouse_down(
+                        MouseButton::Left,
                         cx.listener(move |this, _, w, cx| {
                             this.focus.focus(w, cx);
-                            let mut s = this.st.borrow_mut();
-                            let open = s.menu.take().is_some_and(|m| m.which == tools::Which::Login);
+                            let mut s = this.turn();
+                            let open = s.menu.take().is_some_and(|m| m.which == tools::Which::Glitches);
                             (s.note, s.say) = (None, None);
                             if !open && s.settle() {
-                                // The words that go with the state stand in the bottom line meanwhile.
-                                if let login::Status::Empty(t) | login::Status::Bad(t) | login::Status::Away(t) =
-                                    &s.login
-                                {
-                                    s.note = Some(t.clone());
-                                }
-                                s.open_menu(tools::Which::Login, (full - right, 2.));
+                                s.open_menu(tools::Which::Glitches, (full - right + MORE, 2.));
                             }
                             this.finish(&mut s, cx);
                         }),
                     )
-                    .child(shoonya.size_full()),
+                    .child(glitches.size_full()),
             )
             .child(
                 div()
@@ -455,14 +570,14 @@ impl Screen {
                         MouseButton::Left,
                         cx.listener(move |this, _, w, cx| {
                             this.focus.focus(w, cx);
-                            let mut s = this.st.borrow_mut();
+                            let mut s = this.turn();
                             let open = s.menu.take().is_some_and(|m| m.which == tools::Which::Feed);
                             (s.note, s.say) = (None, None);
                             if !open && s.settle() {
                                 if let feed::Status::Off(t) = s.feed_status() {
                                     s.note = Some(t);
                                 }
-                                s.open_menu(tools::Which::Feed, (full - right + SHOONYA, 2.));
+                                s.open_menu(tools::Which::Feed, (full - right + MORE + GLITCHES, 2.));
                             }
                             this.finish(&mut s, cx);
                         }),
@@ -480,7 +595,7 @@ impl Screen {
                         MouseButton::Left,
                         cx.listener(move |this, _, w, cx| {
                             this.focus.focus(w, cx);
-                            let mut s = this.st.borrow_mut();
+                            let mut s = this.turn();
                             let open = s.menu.take().is_some_and(|m| m.which == tools::Which::Hues);
                             (s.note, s.say) = (None, None);
                             if !open && s.settle() {
@@ -498,10 +613,114 @@ impl Screen {
     }
 }
 
+/// The app's sign, as in its icon: 2 : 1. And a name beside it.
+fn sign(p: &mut Painter, name: &str, active: bool) {
+    let t = p.t;
+    let c = |v: u32| gpui::rgb(v).into();
+    p.round(13., 9., 6., 16., 1.5, c(0x5bb5d6));
+    p.round(22., 18., 6., 7., 1.5, c(0x93bb47));
+    p.round(24., 9.5, 2., 2., 1., t.focus);
+    p.round(24., 13.5, 2., 2., 1., t.focus);
+    p.text(name, 38., 0., BAR, St(13., 600, if active { t.text } else { t.dim }), Al::L);
+}
+
+fn options(title: &str, bounds: WindowBounds, focus: bool) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.to_string().into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        focus,
+        window_min_size: Some(size(px(520.), px(520.))),
+        ..Default::default()
+    }
+}
+
+/// Opens the second window when it is wanted. With a second monitor it fills that one.
+fn second_window(main: &gpui::Entity<Screen>, cx: &mut App) {
+    let (st, links, began) = {
+        let m = main.read(cx);
+        (m.st.clone(), m.links.clone(), m.began)
+    };
+    if links.over.get() || links.opening.get() || links.second.get().is_some() || !st.borrow().more {
+        return;
+    }
+    links.opening.set(true);
+    st.borrow_mut().new_side();
+    let at = links.first.get().and_then(|w| w.update(cx, |_, w, cx| w.display(cx).map(|d| d.id())).ok().flatten());
+    let other = cx.displays().iter().map(|d| d.id()).find(|d| at.is_some() && Some(*d) != at);
+    let bounds = Bounds::centered(other, size(px(1720.), px(900.)), cx);
+    let bounds = if other.is_some() { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) };
+    let options = WindowOptions { display_id: other, ..options("Ratio - more ratios", bounds, links.front.get()) };
+    let (main, know) = (main.clone(), links.clone());
+    let task = cx.open_window(options, move |w, cx| {
+        know.second.set(Some(w.window_handle()));
+        cx.new(|cx| {
+            cx.observe_window_activation(w, |_, _, cx| cx.notify()).detach();
+            cx.observe(&main, |_, _, cx| cx.notify()).detach();
+            let focus = cx.focus_handle();
+            focus.focus(w, cx);
+            Screen { st, main: Some(main), links: know, focus, feed: None, bar_hot: None, began }
+        })
+    });
+    cx.spawn(async move |_| {
+        if let Err(e) = task.await {
+            eprintln!("Could not open the second window: {e}");
+        }
+        links.opening.set(false);
+    })
+    .detach();
+}
+
+/// Closing the first window ends the app. The second one keeps its ratios for the next time.
+fn window_closed(main: &gpui::Entity<Screen>, id: WindowId, cx: &mut App) {
+    let links = main.read(cx).links.clone();
+    if links.second.get().is_none_or(|w| w.window_id() != id) {
+        links.over.set(true);
+        main.read(cx).st.borrow().log.close(glitch::clock());
+        cx.quit();
+        return;
+    }
+    links.second.set(None);
+    if !links.over.get() {
+        main.update(cx, |m, cx| {
+            let mut s = m.st.borrow_mut();
+            (s.more, s.side) = (false, None);
+            s.save();
+            cx.notify();
+        });
+    }
+}
+
+/// The app ends when something in it goes wrong. What it was is written down next to it, so that it can be put right.
+fn note_troubles() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        if let Some(dir) = std::env::current_exe().ok().as_ref().and_then(|p| p.parent()) {
+            glitch::write(&glitch::place(dir), glitch::clock(), &format!("Crash: {i}"));
+        }
+        usual(i);
+    }));
+}
+
+fn load_fonts(cx: &App) {
+    let fonts: [&'static [u8]; 4] = [
+        include_bytes!("../assets/HankenGrotesk-Regular.ttf"),
+        include_bytes!("../assets/HankenGrotesk-Medium.ttf"),
+        include_bytes!("../assets/HankenGrotesk-SemiBold.ttf"),
+        include_bytes!("../assets/HankenGrotesk-Bold.ttf"),
+    ];
+    if let Err(e) = cx.text_system().add_fonts(fonts.map(Cow::Borrowed).to_vec()) {
+        eprintln!("Could not load the font: {e}");
+    }
+}
+
 fn main() {
+    note_troubles();
     // --size W H, --colours NAME: start with that set, --behind: open without taking the focus,
-    // --fresh: neither read nor keep changes, and no login. --login-test FOLDER ADDRESS: login with that folder's .env
-    // at a pretended Shoonya on this PC.
+    // --fresh: neither read nor keep changes, and no feed.
     let began = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     let has = |name: &str| args.iter().any(|a| a == name);
@@ -517,16 +736,17 @@ fn main() {
     let hue = colours.map_or(0, |n| theme::hue(&n.replace('-', " ")));
     // Changes are kept next to the app.
     let file = std::env::current_exe().ok().filter(|_| !fresh).map(|p| p.with_file_name("Ratio-saved.txt"));
-    let try_out = args.iter().position(|a| a == "--login-test").map(|i| (args.get(i + 1), args.get(i + 2)));
-    let shoonya = match try_out {
-        // Never anywhere but this PC.
-        Some((Some(dir), Some(to))) if to.starts_with("http://127.0.0.1:") => Some((dir.into(), Some(to.clone()))),
-        Some(_) => None,
-        None => file.as_ref().and_then(|f| f.parent()).map(|d| (d.to_path_buf(), None)),
-    };
+    let home = file.as_ref().and_then(|f| f.parent()).map(std::path::Path::to_path_buf);
     // The date in India.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let today = (now + 19800).div_euclid(86400);
+
+    // Without a key for this PC nothing is loaded but the lock.
+    let id = license::machine();
+    let until = match id.ok_or(license::No::None).and_then(|id| license::kept(&id, today)) {
+        Ok(d) => d,
+        Err(no) => return lock::run(id, today, no, behind),
+    };
 
     let say = move |what: &str| {
         if let Some(b) = began {
@@ -545,28 +765,12 @@ fn main() {
     });
     gpui_platform::application().run(move |cx: &mut App| {
         say("run");
-        let fonts: [&'static [u8]; 4] = [
-            include_bytes!("../assets/HankenGrotesk-Regular.ttf"),
-            include_bytes!("../assets/HankenGrotesk-Medium.ttf"),
-            include_bytes!("../assets/HankenGrotesk-SemiBold.ttf"),
-            include_bytes!("../assets/HankenGrotesk-Bold.ttf"),
-        ];
-        if let Err(e) = cx.text_system().add_fonts(fonts.map(Cow::Borrowed).to_vec()) {
-            eprintln!("Could not load the font: {e}");
-        }
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, want, cx))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Ratio".into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
-            focus: !behind,
-            window_min_size: Some(size(px(520.), px(520.))),
-            ..Default::default()
-        };
+        load_fonts(cx);
+        let options = options("Ratio", WindowBounds::Windowed(Bounds::centered(None, want, cx)), !behind);
         cx.open_window(options, move |w, cx| {
-            cx.new(|cx| {
+            let links = Rc::new(Links::default());
+            links.first.set(Some(w.window_handle()));
+            let main = cx.new(|cx| {
                 cx.observe_window_activation(w, |_, _, cx| cx.notify()).detach();
                 let focus = cx.focus_handle();
                 focus.focus(w, cx);
@@ -574,23 +778,15 @@ fn main() {
                 let mut st = work.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
                 st.motion.on = moves;
                 say("ready");
-                let ask = shoonya.map(|(dir, to): (std::path::PathBuf, _)| {
-                    st.home = Some(dir.clone());
-                    let (tell, news) = async_channel::unbounded();
-                    cx.spawn(async move |this: gpui::WeakEntity<Screen>, cx| {
-                        while let Ok(s) = news.recv().await {
-                            let done = this.update(cx, |this, cx| {
-                                this.st.borrow_mut().login_news(s);
-                                cx.notify();
-                            });
-                            if done.is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                    login::start(dir, to, tell)
-                });
+                st.home = home;
+                st.begin_start(false);
+                if let Some(dir) = &st.home {
+                    st.log = glitch::Log::open(dir, glitch::clock());
+                    if st.healed {
+                        let t = "Your settings file was damaged. Those of the last good start were taken";
+                        st.log.add(glitch::clock(), t);
+                    }
+                }
                 let feed = st.home.clone().map(|dir| {
                     let (tell, news) = async_channel::unbounded();
                     cx.spawn(async move |this: gpui::WeakEntity<Screen>, cx| {
@@ -623,8 +819,19 @@ fn main() {
                         cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
                         let done = this.update(cx, |this, cx| {
-                            if this.st.borrow_mut().clock(now) {
+                            // The last day of the key is over while the app is open.
+                            if license::over(until, (now + 19800).div_euclid(86400)) {
+                                this.st.borrow().log.close(now);
+                                lock::again();
+                                return cx.quit();
+                            }
+                            let mut s = this.st.borrow_mut();
+                            if s.clock(now) {
                                 cx.notify();
+                            }
+                            // Another expiry needs other prices.
+                            if let (Some(a), Some(to)) = (s.feed.take(), &this.feed) {
+                                let _ = to.send(a);
                             }
                         });
                         if done.is_err() {
@@ -633,11 +840,17 @@ fn main() {
                     }
                 })
                 .detach();
-                Screen { st: Rc::new(RefCell::new(st)), ask, feed, focus, bar_hot: None, began }
-            })
+                let st = Rc::new(RefCell::new(st));
+                Screen { st, main: None, links, feed, focus, bar_hot: None, began }
+            });
+            let at = main.clone();
+            cx.on_window_closed(move |cx, id| window_closed(&at, id, cx)).detach();
+            // It may have been open the last time.
+            let at = main.clone();
+            cx.defer(move |cx| second_window(&at, cx));
+            main
         })
         .detach_and_log_err(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
         if !behind {
             cx.activate(true);
         }

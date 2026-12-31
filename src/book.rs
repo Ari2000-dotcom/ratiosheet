@@ -108,9 +108,13 @@ pub struct Book {
     /// Every sheet added, renamed, deleted, moved or cut and pasted lines in or out of, in order.
     pub(crate) ops: Vec<crate::shape::Op>,
     pub blocks: [Sheet; 3],
+    /// Script and expiry the app itself went on to.
+    pub(crate) guess: [Option<(String, i64)>; 3],
     pub sample: bool,
     /// Prices of the data feed; with one, no sample price is shown.
     pub live: Option<Live>,
+    /// Today, in days from 1970; 0 when it was not told.
+    pub day: i64,
     /// Outside market hours nobody bids or asks: the last traded price stands in for both.
     pub closed: bool,
     /// After a sort: each row that moved, and the one it came from.
@@ -207,6 +211,62 @@ const TOP: &[(&str, &str)] = &[
     ("FD6", "=AGGREGATE(14,6,FD8:FD$LAST,1)-0.02"),
     ("FG6", "=AGGREGATE(14,6,FG8:FG$LAST,1)-0.02"),
 ];
+/// Helper columns of a ratio: its average, whether that dips under the row before and the row after, and its rise.
+/// Those from the third on stand in columns the Excel file leaves empty.
+pub fn helpers(g: usize) -> [&'static str; 4] {
+    [
+        ["EO", "EP", "EQ", "FD"],
+        ["ER", "ES", "ET", "FG"],
+        ["EU", "EV", "EW", "EX"],
+        ["EY", "EZ", "FA", "FB"],
+        ["FC", "FE", "FF", "FH"],
+        ["FI", "FJ", "FK", "FL"],
+    ][g]
+}
+/// The formulas of a further ratio, the same as those of the first two: for a row (that of row 8), and above the rows.
+type Lines = Vec<(String, String)>;
+fn further(g: usize) -> (Lines, Lines) {
+    let [a, b, c] = [1, 2, 3].map(|k| crate::calc::letters(SEEN + 3 * g as u32 + k));
+    let [avg, under, over, rise] = helpers(g);
+    let own = |t: &str| {
+        t.replace("{a}", &a)
+            .replace("{b}", &b)
+            .replace("{c}", &c)
+            .replace("{avg}", avg)
+            .replace("{under}", under)
+            .replace("{over}", over)
+            .replace("{rise}", rise)
+    };
+    let all = |l: &[(&str, &str)]| l.iter().map(|(c, f)| (own(c), own(f))).collect();
+    let rows = [
+        ("{a}", "=($DQ8*{b}$6-$DP8*{a}$6)"),
+        ("{b}", "=$DR8*{b}$6-$DO8*{a}$6"),
+        ("{c}", "=(($DO8+$DP8)*{a}$6+($DQ8+$DR8)*{b}$6)*0.0010225"),
+        ("{avg}", "=IF(({a}8+{b}8)/2=0,-1000,({a}8+{b}8)/2)"),
+        ("{under}", "=IF({avg}8<{avg}7,1,0)"),
+        ("{over}", "=IF({avg}8<{avg}9,1,0)"),
+        ("{rise}", "=IF(({b}8-{a}8)>200,0,IF(({b}8-{a}8)=0,0,({avg}8-{avg}7)))"),
+    ];
+    let top = [
+        ("{a}5", "={avg}6"),
+        ("{b}5", "={rise}6"),
+        ("{c}5", "'EXP"),
+        ("{c}6", "={a}6/{b}6"),
+        ("{avg}6", "=AGGREGATE(14,6,{avg}7:{avg}$LAST,1)-0.02"),
+        ("{rise}6", "=AGGREGATE(14,6,{rise}8:{rise}$LAST,1)-0.02"),
+    ];
+    (all(&rows), all(&top))
+}
+/// Bid and ask of a price: with the market closed the last traded price for both. Those of an earlier day are no prices to
+/// trade at: until the first one of today there is none.
+fn both(closed: bool, day: i64, q: &Quote) -> (Option<f64>, Option<f64>) {
+    let old = q.at > 0 && (q.at / 1000 + 19800).div_euclid(86400) < day;
+    match (closed, old) {
+        (true, _) => (q.last, q.last),
+        (false, true) => (None, None),
+        _ => (q.bid, q.ask),
+    }
+}
 const HEADS: [&str; 7] = ["SYMBOL", "EXPIRY", "OP TYPE", "START", "END", "STEP", "DIFF"];
 
 impl Book {
@@ -217,9 +277,11 @@ impl Book {
             names: BTreeMap::new(),
             ops: vec![],
             blocks,
+            guess: Default::default(),
             sample,
             live: None,
             closed: false,
+            day: 0,
             order: vec![],
             weeks: Default::default(),
             ratio: 0,
@@ -311,7 +373,7 @@ impl Book {
     }
 
     /// Writes the formulas of a container into RATIO and SYNTHETIC.
-    fn block(&mut self, i: usize) {
+    pub(crate) fn block(&mut self, i: usize) {
         let s = self.blocks[i].clone();
         let by = i as u32 * WIDE;
         let (two, day, bold) = (self.style_id("0.00"), self.style_id("dd-mm-yy"), self.styles.len() as u8 - 1);
@@ -340,8 +402,30 @@ impl Book {
             put(SEEN + by + k as u32, 4, t, if k == 1 { day } else { plain });
         }
         put(SEEN + by, 5, format!("=SYNTHETIC!B{}", i as u32 * TALL + 6), two);
-        for (k, q) in [(1, s.qty[0][0]), (2, s.qty[0][1]), (4, s.qty[1][0]), (5, s.qty[1][1])] {
-            put(SEEN + by + k, 6, q.to_string(), plain);
+        for (g, q) in s.qty.iter().enumerate() {
+            let c = SEEN + by + 3 * g as u32;
+            put(c + 1, 6, q[0].to_string(), plain);
+            put(c + 2, 6, q[1].to_string(), plain);
+            if g < 2 {
+                continue;
+            }
+            put(c + 1, 3, format!("'{}", s.ratio(g)), bold);
+            let (rows, top) = further(g);
+            for (at, f) in top {
+                let Some((c, r)) = cell(&at) else { continue };
+                put(c + by, r, shift(&f.replace("LAST", &last.to_string()), by as i64, 0, true), two);
+            }
+            let [_, under, over, rise] = helpers(g);
+            for n in 0..s.pairs().len() as u32 {
+                for (c, f) in &rows {
+                    if n == 0 && (c == under || c == rise) {
+                        continue;
+                    }
+                    let style = if c == under || c == over { plain } else { two };
+                    let f = shift(f, by as i64, n as i64 - 1, true);
+                    put(crate::calc::column(c).unwrap_or(1) + by, 7 + n, f, style);
+                }
+            }
         }
         for (at, f) in TOP {
             let Some((c, r)) = cell(at) else { continue };
@@ -392,12 +476,15 @@ impl Book {
             ("Synthetic rate", format!("=(G{}+G{})/2-(G{}+G{})/2+G{}", r(3), r(4), r(5), r(6), r(2)), two),
             ("Best buy", format!("=AGGREGATE(15,6,E{0}:I{0},1)", r(7)), two),
             ("Best sell", format!("=AGGREGATE(14,6,E{0}:I{0},1)", r(8)), two),
+            ("Lowest straddle", format!("=AGGREGATE(15,6,E{0}:I{0},1)", r(9)), two),
         ];
         for (k, (a, f, style)) in left.into_iter().enumerate() {
             put(1, k as u32 + 1, format!("'{a}"), bold);
             put(2, k as u32 + 1, f, style);
         }
-        for (k, a) in ["", "Strike", "CE bid", "CE ask", "PE bid", "PE ask", "Buy", "Sell"].iter().enumerate().skip(1) {
+        for (k, a) in
+            ["", "Strike", "CE bid", "CE ask", "PE bid", "PE ask", "Buy", "Sell", "Straddle"].iter().enumerate().skip(1)
+        {
             put(4, k as u32 + 1, format!("'{a}"), bold);
         }
         for k in 0..5u32 {
@@ -422,6 +509,8 @@ impl Book {
             }
             put(c, 7, format!("={l}{}+{l}{}-{l}{}", r(2), r(4), r(5)), two);
             put(c, 8, format!("={l}{}+{l}{}-{l}{}", r(2), r(3), r(6)), two);
+            // One call and one put of the same strike, each halfway between bid and ask.
+            put(c, 9, format!("=({l}{}+{l}{})/2+({l}{}+{l}{})/2", r(3), r(4), r(5), r(6)), two);
         }
         self.tabs[self.synth as usize].used = (9, 3 * TALL);
         self.tabs[self.ratio as usize].used = (LEFT + 3 * WIDE, 6 + crate::sheet::ROWS as u32);
@@ -445,6 +534,10 @@ impl Book {
         self.touched(&dirty, &[]);
     }
 
+    /// The cell of India VIX, under the index prices.
+    pub fn vix(&self) -> Addr {
+        Addr { s: self.market, c: crate::calc::column("AW").unwrap_or(1), r: 3 + scripts().count() as u32 }
+    }
     /// Index prices beside the contracts, and the sample contracts under them.
     fn prices(&mut self) {
         let Some(tab) = self.tabs.get(self.market as usize) else { return };
@@ -464,6 +557,9 @@ impl Book {
             let v = if self.sample && self.live.is_none() && s == script { spot } else { "#N/A" };
             out.push(((at("AW"), r), (v.into(), two)));
         }
+        let vix = self.vix();
+        out.push(((vix.c - 1, vix.r), ("'INDIA VIX".into(), bold)));
+        out.push(((vix.c, vix.r), ("#N/A".into(), two)));
         if self.sample && self.live.is_none() {
             let day: i64 = day.parse().unwrap_or(0);
             let day = crate::sheet::days(day / 10000, day / 100 % 100, day % 100) + EPOCH;
@@ -528,6 +624,7 @@ impl Book {
     /// Gives each contract the sheet needs a row in MarketWatch, and frees those of the others.
     pub fn wanted(&mut self, list: Vec<Contract>) {
         let (two, day, m) = (self.style_id("0.00"), self.style_id("dd-mm-yy"), self.market);
+        let vix = self.vix().r;
         let Some(l) = &mut self.live else { return };
         let Some(tab) = self.tabs.get_mut(m as usize) else { return };
         let col = |c: &str| crate::calc::column(c).unwrap_or(1);
@@ -538,6 +635,7 @@ impl Book {
             dirty.extend(tab.cells.extract_if(|k, _| gone.contains(&k.1)).map(|x| Addr { s: m, c: x.0.0, r: x.0.1 }));
         }
         l.at = scripts().enumerate().map(|(i, s)| (crate::feed::spot(s), (3 + i as u32, true))).collect();
+        l.at.insert(crate::feed::VIX.into(), (vix, true));
         let used: HashSet<u32> = l.rows.values().copied().collect();
         let mut free = FEED.filter(|r| !used.contains(r));
         for c in &list {
@@ -580,6 +678,10 @@ impl Book {
         }
         self.quotes(all);
     }
+    /// Bid and ask as the cells show them.
+    pub fn sides(&self, q: &Quote) -> (Option<f64>, Option<f64>) {
+        both(self.closed, self.day, q)
+    }
     /// New prices, or none any more. Only what hangs on a changed one is worked out again.
     pub fn quotes(&mut self, list: Vec<(String, Option<Quote>)>) {
         let m = self.market;
@@ -595,7 +697,7 @@ impl Book {
                 None => l.quotes.remove(&k),
             };
             let q = q.unwrap_or_default();
-            let (b, a) = if self.closed { (q.last, q.last) } else { (q.bid, q.ask) };
+            let (b, a) = both(self.closed, self.day, &q);
             let cells =
                 [(bid, b), (ask, a), (last, q.last), (mean, q.mean), (volume, q.volume), (interest, q.interest)];
             let cells = if index { &[(spot, q.last)][..] } else { &cells[..] };
@@ -799,22 +901,17 @@ impl Book {
         }
         self.index.get(&r)?.get(&key(want)?).copied()
     }
-    /// Works out cells on a thread with a large stack: a long chain of cells goes deep.
+    /// Works out cells on the helper thread, which has the stack for long chains of cells.
     pub fn calc(&mut self, list: &[Addr]) {
         let todo: Vec<Addr> =
             list.iter().filter(|a| !self.cache.contains_key(a) && !self.text(**a).is_empty()).copied().collect();
         if todo.is_empty() && !self.unsettled {
             return;
         }
-        std::thread::scope(|s| {
-            let run = std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, || {
-                self.settle();
-                for a in todo {
-                    self.value(a);
-                }
-            });
-            if let Err(e) = run {
-                eprintln!("Could not start the calculation: {e}");
+        crate::helper::run(|| {
+            self.settle();
+            for a in todo {
+                self.value(a);
             }
         });
     }
@@ -855,6 +952,11 @@ impl Book {
     pub(crate) fn forget(&mut self, a: Addr) {
         self.cache.remove(&a);
         self.index.retain(|r, _| !crate::change::inside_rng(r, a));
+    }
+    /// How many things are remembered about worked-out cells.
+    #[cfg(test)]
+    pub fn memory(&self) -> usize {
+        self.cache.len() + self.index.len() + self.reads.size()
     }
     /// Forgets every worked-out value.
     pub fn changed(&mut self) {
@@ -965,7 +1067,7 @@ impl Book {
         }
         self.redo.clear();
     }
-    fn swap(&mut self, step: Step) -> Step {
+    pub(crate) fn swap(&mut self, step: Step) -> Step {
         match step {
             Step::Shape(s) => {
                 let old = self.snapshot();
@@ -1095,7 +1197,9 @@ impl Book {
             (4, 4) => End,
             (4, 5) => Step,
             (4, 6) => Diff,
-            (6, 1 | 2 | 4 | 5) => Qty(u8::from(k > 2), ((k - 1) % 3) as u8),
+            (6, 1..) if (k - 1) % 3 < 2 && ((k - 1) / 3) < self.blocks.get(i as usize)?.qty.len() as u32 => {
+                Qty(((k - 1) / 3) as u8, ((k - 1) % 3) as u8)
+            }
             _ => return None,
         };
         (i < 3).then_some((i as usize, f))
@@ -1119,21 +1223,18 @@ impl Book {
         let mut out = String::from("Ratio 1\n");
         let safe = |t: &str| t.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "").replace('\t', "\\t");
         for (i, s) in self.blocks.iter().enumerate() {
-            let q = s.qty;
             out += &format!(
-                "block\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "block\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 safe(&s.script),
                 s.expiry,
                 s.put,
                 s.start,
                 s.end,
                 s.step,
-                s.diff,
-                q[0][0],
-                q[0][1],
-                q[1][0],
-                q[1][1]
+                s.diff
             );
+            s.qty.iter().flatten().for_each(|n| out += &format!("\t{n}"));
+            out.push('\n');
         }
         out += &format!("sample\t{}\n", self.sample);
         out += &self.ops_lines();
@@ -1190,12 +1291,15 @@ impl Book {
                 ["block", i, script, day, put, ref n @ ..] => {
                     let v: Vec<i32> =
                         n.iter().filter_map(|n| n.parse().ok()).filter(|n| (1..=500_000).contains(n)).collect();
-                    let ([a, b, c, d, e, f, g, h], Ok(i @ 0..3), Ok(day)) =
+                    let ([a, b, c, d, q @ ..], Ok(i @ 0..3), Ok(day)) =
                         (&v[..], i.parse::<usize>(), day.parse::<i64>())
                     else {
                         continue;
                     };
-                    if !(0..100_000).contains(&day) || script.is_empty() {
+                    let two = q.len() % 2 == 0
+                        && (2..=crate::sheet::RATIOS).contains(&(q.len() / 2))
+                        && q.len() + 4 == n.len();
+                    if !(0..100_000).contains(&day) || script.is_empty() || !two {
                         continue;
                     }
                     self.blocks[i] = Sheet {
@@ -1206,7 +1310,7 @@ impl Book {
                         end: *b,
                         step: *c,
                         diff: *d,
-                        qty: [[*e, *f], [*g, *h]],
+                        qty: q.chunks(2).map(|q| [q[0], q[1]]).collect(),
                     };
                     self.block(i);
                 }
@@ -1409,4 +1513,3 @@ pub(crate) fn plain_value(v: &V) -> String {
 }
 /// How many cells may hang on each other in one chain, and the stack that needs.
 const DEEP: usize = 20_000;
-const STACK: usize = 1 << 29;

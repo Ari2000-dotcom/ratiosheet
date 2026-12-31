@@ -3,11 +3,9 @@
 use crate::{
     book::TALL,
     calc::{Addr, V},
-    env,
     sheet::{self, civil, days},
     state::State,
     tools::Which,
-    tunnel::quick,
 };
 use async_channel::Sender;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
@@ -22,9 +20,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tungstenite::{Error, Message, WebSocket, client::IntoClientRequest, handshake::HandshakeError, http::HeaderValue};
+use windows::Win32::Networking::WinSock::{SOCKET, WSAIoctl};
 
 /// Prices the hub gives over one connection to a guest, and most connections made. The hub allows a visitor 20.
 const EACH: usize = 120;
@@ -34,6 +33,14 @@ const CHUNK: usize = 50;
 /// Without a word from the hub for so long, the line is dead. It is asked for one every few seconds.
 const SILENT: Duration = Duration::from_secs(12);
 const ASK: Duration = Duration::from_secs(4);
+/// How often the closing prices are asked for.
+const CLOSES: Duration = Duration::from_secs(900);
+/// How often the expiries are asked for, so that new ones appear while the app stays open for days.
+const EXPIRIES: Duration = Duration::from_secs(1800);
+/// A strike the exchange does not list may be listed later: it is asked for again.
+const AGAIN: Duration = Duration::from_secs(600);
+/// In market hours a feed that sends no new price for so many seconds stands still, although the line is there.
+const QUIET: i64 = 90;
 /// Prices older than a break of this length are taken out of the sheet.
 const STALE: Duration = Duration::from_secs(4);
 
@@ -51,6 +58,8 @@ impl Contract {
         format!("{}:{y:04}-{m:02}-{d:02}:{}:{kind}", spot(&self.script), self.strike)
     }
 }
+/// The hub's name for India VIX.
+pub const VIX: &str = "quote:nse:indiavix";
 /// The hub's name for the index or share itself.
 pub fn spot(script: &str) -> String {
     match script {
@@ -98,6 +107,8 @@ pub enum News {
     Later(String),
     /// Too long without the hub: these prices may be wrong by now.
     Lost(Vec<String>),
+    /// What an index closed at on a day; nothing when there was no trading.
+    Close(String, i64, Option<f64>),
     /// Real expiries of a script.
     Days(String, Vec<i64>),
     Say(String),
@@ -134,6 +145,33 @@ impl Place {
 }
 fn home(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+fn saved(f: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(f).and_then(|m| m.modified()).ok()
+}
+fn key_file(dir: &Path) -> PathBuf {
+    dir.join(".env")
+}
+/// The key for the hub, if it asks for one: the line DATAFEED_KEY= of `.env`. Nothing else in that file is looked at.
+fn key(dir: &Path) -> String {
+    let text = std::fs::read_to_string(key_file(dir)).unwrap_or_default();
+    let line = text.trim_start_matches('\u{feff}').lines().rev().find_map(|l| {
+        let l = l.trim();
+        let (name, value) = l.strip_prefix("export ").unwrap_or(l).split_once('=')?;
+        (name.trim() == "DATAFEED_KEY").then_some(value.trim())
+    });
+    let line = line.unwrap_or("");
+    let bare = ['"', '\''].iter().find_map(|q| line.strip_prefix(*q)?.strip_suffix(*q));
+    bare.unwrap_or(line).to_string()
+}
+/// Small packets go out at once and are confirmed at once, which saves up to 40 ms for each price.
+fn quick(s: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    let _ = s.set_nodelay(true);
+    // SIO_TCP_SET_ACK_FREQUENCY: confirm every packet. Without it the line only is a little slower.
+    let (one, mut n) = (1u32, 0u32);
+    let at = Some((&raw const one).cast());
+    unsafe { WSAIoctl(SOCKET(s.as_raw_socket() as usize), 0x9800_0017, at, 4, None, 0, &mut n, None, None) };
 }
 /// The address is kept next to the app in a file of its own, as it is no secret. The key, if there is one, is in `.env`.
 fn file(dir: &Path) -> PathBuf {
@@ -194,7 +232,7 @@ impl Write for Line {
 /// Why there is no connection, and whether trying again soon makes sense.
 struct No(String, bool);
 
-// As for the login: the bigger set of ciphers needs more tools to build.
+// The bigger set of ciphers needs more tools to build.
 #[allow(deprecated)]
 fn connect(p: &Place, key: &str) -> Result<WebSocket<Line>, No> {
     let soon = |t: &str| No(t.into(), true);
@@ -250,6 +288,34 @@ fn connect(p: &Place, key: &str) -> Result<WebSocket<Line>, No> {
     Ok(ws)
 }
 
+fn day(d: &Value) -> Option<i64> {
+    let mut p = d.as_str()?.splitn(3, '-').map(|x| x.parse::<i64>().ok());
+    Some(days(p.next()??, p.next()??, p.next()??))
+}
+/// Marks the answers with closing prices.
+const CLOSE: &str = "close ";
+/// Asks for the closing prices of the last days: of the indices, and of India VIX by way of the NIFTY straddle that ends on
+/// `expiry`. The hub keeps three past days of those.
+pub fn closes(today: i64, expiry: Option<i64>) -> Vec<Value> {
+    let iso = |d: i64| {
+        let (y, m, d) = civil(d);
+        format!("{y:04}-{m:02}-{d:02}")
+    };
+    let mut out: Vec<Value> = sheet::scripts()
+        .map(|s| {
+            let id = spot(s).replacen("quote:", "", 1);
+            json!({"op": "history", "req": format!("{CLOSE}{id}"), "id": id, "interval": "1d",
+                "from": iso(today - 10), "to": iso(today)})
+        })
+        .collect();
+    if let Some(e) = expiry {
+        out.extend((1..8).map(|n| today - n).filter(|d| !sheet::weekend(*d)).take(3).map(
+            |d| json!({"op": "straddle_history", "req": "vix", "underlying": "nse:nifty", "expiry": iso(e), "date": iso(d)}),
+        ));
+    }
+    out
+}
+
 /// What a message of the hub means.
 pub fn heard(text: &str) -> Vec<News> {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return vec![] };
@@ -278,11 +344,22 @@ pub fn heard(text: &str) -> Vec<News> {
             let later = why.contains("not available") || why.contains("try again");
             vec![if later { News::Later(word("topic")) } else { News::Bad(word("topic")) }]
         }
+        // Daily prices of an index: time, open, high, low, close, volume.
+        Some("hist") => {
+            let id = v["req"].as_str().and_then(|r| r.strip_prefix(CLOSE));
+            let (Some(id), Some(d), Some(list)) = (id, day(&v["day"]), v["candles"].as_array()) else { return vec![] };
+            let close = list.last().and_then(|c| c[4].as_f64()).filter(|c| *c > 0.);
+            vec![News::Close(format!("quote:{id}"), d, close)]
+        }
+        // India VIX has no daily prices there, but it stands beside each minute of a past day's straddle.
+        Some("straddle_history") => {
+            let last = v["bars"].as_array().and_then(|b| b.iter().rev().find_map(|b| b["vix"].as_f64()));
+            match (day(&v["date"]), last.filter(|c| *c > 0.)) {
+                (Some(d), Some(c)) => vec![News::Close(VIX.into(), d, Some(c))],
+                _ => vec![],
+            }
+        }
         Some("universe") => {
-            let day = |d: &Value| {
-                let mut p = d.as_str()?.splitn(3, '-').map(|x| x.parse::<i64>().ok());
-                Some(days(p.next()??, p.next()??, p.next()??))
-            };
             let list = v["results"].as_array().into_iter().flatten();
             list.filter_map(|r| {
                 let script = match r["id"].as_str()? {
@@ -317,12 +394,15 @@ impl Shard {
         std::thread::spawn(move || {
             let on = || !stop.load(Ordering::Relaxed);
             let mut fails = 0u32;
+            // Since when there is no line, and whether the old prices were taken out.
+            let (mut down, mut told) = (Instant::now(), false);
             while on() {
                 let why = match connect(&p, &key) {
                     Ok(mut ws) => {
                         let from = Instant::now();
                         let _ = tell.send_blocking(News::Line(n, Ok(())));
                         listen(&mut ws, n == 0, &wish, &on, &tell);
+                        (down, told) = (Instant::now(), false);
                         let _ = ws.close(None);
                         let _ = ws.flush();
                         if from.elapsed() > Duration::from_secs(20) {
@@ -339,17 +419,17 @@ impl Shard {
                 // At once, then after 1, 2, 4 seconds up to half a minute; a refusal is not asked again so soon.
                 let wait = if why.1 { [0, 1, 2, 4, 8, 15, 30][fails.min(6) as usize] } else { 60 };
                 fails += 1;
-                let (from, mut told) = (Instant::now(), false);
-                while on() && from.elapsed() < Duration::from_secs(wait) {
-                    if !told && from.elapsed() > STALE {
+                let from = Instant::now();
+                loop {
+                    // Tries that take long count too.
+                    if !told && down.elapsed() > STALE {
                         told = true;
                         lose(&wish, &tell);
                     }
+                    if !on() || from.elapsed() >= Duration::from_secs(wait) {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(50));
-                }
-                // Short tries that fail one after another add up.
-                if !told && fails > 2 {
-                    lose(&wish, &tell);
                 }
             }
         });
@@ -366,12 +446,28 @@ fn listen(ws: &mut WebSocket<Line>, first: bool, wish: &Wish, on: &dyn Fn() -> b
     let (mut open, mut since) = (0usize, Instant::now());
     let mut later: Vec<(Instant, String)> = vec![];
     let (mut word, mut asked) = (Instant::now(), Instant::now());
-    if first && ws.send(Message::text(json!({"op": "universe", "req": "u"}).to_string())).is_err() {
-        return;
-    }
+    let mut expiries = Instant::now();
+    // Closing prices: asked for now and then, so that yesterday's are there when the app stays open over night.
+    let (mut nifty, mut next): (Vec<i64>, _) = (vec![], Instant::now() + Duration::from_secs(5));
     while on() {
+        if first && Instant::now() >= expiries {
+            expiries = Instant::now() + EXPIRIES;
+            if ws.send(Message::text(json!({"op": "universe", "req": "u"}).to_string())).is_err() {
+                return;
+            }
+        }
+        if first && Instant::now() >= next {
+            next = Instant::now() + CLOSES;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let today = (now + 19800).div_euclid(86400);
+            for ask in closes(today, nifty.iter().copied().filter(|d| *d >= today).min()) {
+                if ws.send(Message::text(ask.to_string())).is_err() {
+                    return;
+                }
+            }
+        }
         later.retain(|(t, name)| {
-            let wait = t.elapsed() < Duration::from_secs(10);
+            let wait = Instant::now() < *t;
             if !wait {
                 have.remove(name);
             }
@@ -412,9 +508,20 @@ fn listen(ws: &mut WebSocket<Line>, first: bool, wish: &Wish, on: &dyn Fn() -> b
                     if matches!(n, News::Bad(_) | News::Say(_) | News::Later(_)) {
                         open = open.saturating_sub(1);
                     }
+                    // With the expiries everything is known that is needed to ask for the closing prices.
+                    if let News::Days(s, d) = &n
+                        && s == "NIFTY"
+                    {
+                        if *d != nifty {
+                            (nifty, next) = (d.clone(), Instant::now());
+                        }
+                    }
                     if let News::Later(t) = n {
-                        later.push((Instant::now(), t));
+                        later.push((Instant::now() + Duration::from_secs(10), t));
                         continue;
+                    }
+                    if let News::Bad(t) = &n {
+                        later.push((Instant::now() + AGAIN, t.clone()));
                     }
                     if tell.send_blocking(n).is_err() {
                         return;
@@ -481,10 +588,10 @@ pub fn start(dir: PathBuf, tell: Sender<News>) -> mpsc::Sender<Ask> {
         let (mut place, mut want, mut lines) = (None, HashSet::new(), Lines::default());
         let mut first = true;
         loop {
-            let saved = (env::saved(&dir), std::fs::metadata(file(&dir)).and_then(|m| m.modified()).ok());
+            let saved = (saved(&key_file(&dir)), saved(&file(&dir)));
             if first || saved != seen {
                 (first, seen) = (false, saved);
-                let next = (address(&dir), env::load(&dir).feed_key);
+                let next = (address(&dir), key(&dir));
                 if next != now {
                     now = next;
                     lines = Lines::default();
@@ -533,11 +640,92 @@ pub fn open(now: i64) -> bool {
 }
 
 impl State {
-    /// Bid and ask in market hours, the last traded price outside them. True when that changed.
+    /// Bid and ask in market hours, the last traded price outside them; and no expiry that is over: from 15:30 on its
+    /// last day the next one takes its place. True when anything changed.
     pub fn clock(&mut self, now: i64) -> bool {
+        // It comes by every second; a longer gap means that the app stood still.
+        let gap = now - std::mem::replace(&mut self.now, now);
+        if gap > 5 && gap < now {
+            self.log
+                .add(now, format!("Ratio stood still for {}: the PC slept or was too busy", crate::glitch::long(gap)));
+        }
         let before = self.book.closed;
+        let t = now + 19800;
+        self.today = t.div_euclid(86400);
+        self.book.day = self.today;
         self.book.set_closed(!open(now));
-        before != self.book.closed
+        // The day whose trading the index prices belong to: before 9:00 and on weekends an earlier one.
+        self.session = self.today - i64::from(t.rem_euclid(86400) < 32400);
+        while sheet::weekend(self.session) {
+            self.session -= 1;
+        }
+        let live = self.today + i64::from(t.rem_euclid(86400) >= 55800);
+        if live != self.live {
+            self.live = live;
+            self.book.roll(live);
+            self.feed_wants();
+        }
+        // Open since yesterday: everything is loaded anew before the market opens.
+        if self.morning() {
+            self.begin_start(self.book.live.is_some());
+        }
+        let checking = self.go_on();
+        let new = self.renew() || checking;
+        let quiet = self.quiet_since(now);
+        let was = std::mem::replace(&mut self.quiet, quiet);
+        match (was, quiet) {
+            (None, Some(t)) => {
+                let t =
+                    format!("No new price from the feed since {}, although the line stands", crate::glitch::stamp(t));
+                self.log.add(now, t);
+            }
+            (Some(t), None) if self.feed_status() == Status::On && open(now) => {
+                self.log.add(now, format!("New prices again after {}", crate::glitch::long(now - t)));
+            }
+            _ => {}
+        }
+        let other = was != quiet;
+        new || other || before != self.book.closed
+    }
+    /// The line is there and the market open, but no new price comes: the time of the last one, in seconds from 1970.
+    /// So an old price is never taken for a live one.
+    fn quiet_since(&self, now: i64) -> Option<i64> {
+        if !open(now) || !open(now - QUIET) || self.feed_status() != Status::On {
+            return None;
+        }
+        let last = self.book.live.as_ref()?.quotes.values().map(|q| q.at / 1000).max().filter(|t| *t > 0)?;
+        (now - last > QUIET).then_some(last)
+    }
+    fn renew(&mut self) -> bool {
+        let new = self.book.renew(self.live, self.editing());
+        if new {
+            self.feed_wants();
+            self.save();
+        }
+        new
+    }
+    /// Was there no trade on this day, so that the prices are those of the day before? No close in the feed's history is
+    /// not enough, as that of the last day comes there hours later: the indices must also stand where they closed before.
+    fn holiday(&self, day: i64) -> bool {
+        if self.closes.get(&spot("NIFTY")).and_then(|l| l.get(&day)) != Some(&None) {
+            return false;
+        }
+        let quotes = self.book.live.iter().flat_map(|l| &l.quotes);
+        let mut both = quotes.filter(|q| q.0 != VIX).filter_map(|(k, q)| {
+            let before = self.closes.get(k)?.range(..day).rev().find_map(|(_, c)| *c)?;
+            Some((q.last?, before))
+        });
+        // The last price and the close, which is worked out over a while, may differ a little.
+        both.all(|(last, before)| (last / before - 1.).abs() < 0.001)
+    }
+    /// How far `last` is above the close of the trading day before, in points and in percent.
+    pub fn change(&self, topic: &str, last: f64) -> Option<(f64, f64)> {
+        let mut day = self.session;
+        while self.book.closed && self.holiday(day) {
+            day -= 1;
+        }
+        let before = self.closes.get(topic)?.range(..day).rev().find_map(|(_, c)| *c)?;
+        Some((last - before, (last / before - 1.) * 100.))
     }
     pub fn feed_status(&self) -> Status {
         if self.book.live.is_none() {
@@ -550,6 +738,30 @@ impl State {
             _ => Status::Busy,
         }
     }
+    /// Writes down when the line to the feed breaks, why, and when it is back.
+    fn note_line(&mut self, before: &Status, after: &Status) {
+        let now = self.now;
+        match after {
+            Status::On => {
+                if let Some(t) = self.broken.take() {
+                    self.log.add(now, format!("Feed connected again after {}", crate::glitch::long(now - t)));
+                }
+            }
+            _ => {
+                if *before == Status::On && self.broken.is_none() {
+                    self.broken = Some(now);
+                    self.log.add(now, "The connection to the feed broke");
+                }
+                // The same reason comes with every try, but is told once.
+                if let Status::Off(w) = after
+                    && self.log.list.last().is_none_or(|g| g.text != *w)
+                {
+                    self.broken.get_or_insert(now);
+                    self.log.add(now, w);
+                }
+            }
+        }
+    }
     /// News from the feed, all that came since the last drawing.
     pub fn feed_news(&mut self, list: Vec<News>) {
         let mut new: HashMap<String, Option<Quote>> = HashMap::new();
@@ -557,9 +769,11 @@ impl State {
             match n {
                 News::Set(on) => {
                     new.clear();
+                    (self.told, self.listed) = (true, false);
                     self.lines.clear();
                     self.unknown.clear();
                     self.want.clear();
+                    self.closes.clear();
                     if on || self.book.live.is_some() {
                         self.book.set_live(on);
                     }
@@ -567,7 +781,9 @@ impl State {
                 News::Line(n, r) => {
                     let before = self.feed_status();
                     self.lines.insert(n, r);
-                    match self.feed_status() {
+                    let after = self.feed_status();
+                    self.note_line(&before, &after);
+                    match after {
                         Status::Off(w) if before != Status::Off(w.clone()) => self.note = Some(w),
                         Status::On if before != Status::On => {
                             self.note = None;
@@ -580,6 +796,7 @@ impl State {
                     self.lines.remove(&n);
                 }
                 News::Price(t, q) => {
+                    self.unknown.remove(&t);
                     new.insert(t, Some(q));
                 }
                 News::Lost(l) => new.extend(l.into_iter().map(|t| (t, None))),
@@ -587,17 +804,28 @@ impl State {
                     self.unknown.insert(t);
                 }
                 News::Later(_) => {}
-                News::Days(s, d) => {
-                    sheet::list(s, d);
-                    self.book.roll(self.today);
+                News::Close(t, d, c) => {
+                    self.closes.entry(t).or_default().insert(d, c);
                 }
-                News::Say(t) => self.note = Some(t),
+                News::Days(s, d) => {
+                    self.listed = true;
+                    sheet::list(s, d);
+                    self.book.roll(self.live);
+                    self.renew();
+                }
+                News::Say(t) => {
+                    if self.log.list.last().is_none_or(|g| g.text != t) {
+                        self.log.add(self.now, &t);
+                    }
+                    self.note = Some(t);
+                }
             }
         }
         if !new.is_empty() {
             self.book.quotes(new.into_iter().collect());
         }
         self.feed_wants();
+        self.go_on();
         if let Some(m) = self.menu.take_if(|m| m.which == Which::Feed) {
             self.open_menu(Which::Feed, m.at);
         }
@@ -607,12 +835,12 @@ impl State {
         if self.book.live.is_none() {
             return;
         }
-        let mut topics = HashSet::new();
+        let mut topics = HashSet::from([VIX.to_string()]);
         let mut list: Vec<Contract> = vec![];
         for i in 0..self.book.blocks.len() {
             let s = self.book.blocks[i].clone();
             topics.insert(spot(&s.script));
-            if s.expiry < self.today {
+            if s.expiry < self.live {
                 continue;
             }
             let mut add = |strike: i32, put: bool| {
@@ -636,7 +864,7 @@ impl State {
         }
         // The options of Sheet3.
         for c in self.book.chain() {
-            if c.day >= self.today && list.len() < 1000 && topics.insert(c.topic()) {
+            if c.day >= self.live && list.len() < 1000 && topics.insert(c.topic()) {
                 list.push(c);
             }
         }
@@ -652,6 +880,14 @@ impl State {
         let l = self.book.live.as_ref()?;
         if let Status::Off(_) = self.feed_status() {
             return Some(("Data feed is off".into(), true));
+        }
+        if let Some(t) = self.quiet {
+            let t = t + 19800;
+            let same = t.div_euclid(86400) == self.today;
+            let s = t.rem_euclid(86400);
+            let when =
+                if same { format!("since {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { "today".into() };
+            return Some((format!("Feed stands still: no new price {when}"), true));
         }
         let (mut all, mut bad, mut at, mut new) = (0, 0, 0, false);
         for c in l.rows.keys().filter(|c| c.script == script && c.day == day) {

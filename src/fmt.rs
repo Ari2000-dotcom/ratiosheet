@@ -32,7 +32,7 @@ pub fn digits15(t: &str) -> Option<f64> {
 }
 /// Rounds half away from zero at `n` decimals.
 pub fn round(v: f64, n: i32) -> f64 {
-    let p = 10f64.powi(n.abs().min(300));
+    let p = 10f64.powi(n.unsigned_abs().min(300) as i32);
     let r = snap(if n < 0 { v / p } else { v * p });
     if !r.is_finite() {
         return v;

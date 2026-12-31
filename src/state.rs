@@ -6,7 +6,7 @@ use crate::{
     funcs::{FUNCS, range},
     grid,
     motion::{Glide, Motion},
-    sheet::{FIELDS, Field, Val},
+    sheet::{FIELDS, Field, RATIOS, Val},
     sieve::{above, nth},
     theme::HUES,
     tools::{Ask, Cmd, Kind, Kinds, Menu, Which},
@@ -55,6 +55,37 @@ pub enum Act {
     Sieve(u32),
     SiftLine(usize),
     SiftDo(crate::sieve::Do),
+    /// Ends the check at the start.
+    Open,
+    /// On the board of the second window: an index to show or not, a ratio 1:n to put there or take away, one to be
+    /// typed, and the cross of a card.
+    Board(usize),
+    Toggle(usize, i32),
+    Own(usize),
+    DropRatio(usize, usize),
+}
+
+/// What each of the two windows has for itself. The one whose turn it is not waits here.
+macro_rules! side {
+    ($($f:ident: $t:ty),* $(,)?) => {
+        #[derive(Default)]
+        pub struct Side { $($f: $t),* }
+        impl State {
+            /// Gives the turn to the other window. Everything else, prices above all, is the same for both.
+            pub fn turn_over(&mut self) {
+                let Some(mut s) = self.side.take() else { return };
+                $(std::mem::swap(&mut self.$f, &mut s.$f);)*
+                self.side = Some(s);
+                self.aside = !self.aside;
+            }
+        }
+    };
+}
+side! {
+    note: Option<String>, say: Option<String>, grab: Option<Grab>, menu: Option<Menu>,
+    sift: Option<crate::sieve::Sift>, ask: Option<Ask>, motion: Motion, glide: Option<Glide>, scroll: f32, view: f32,
+    full: f32, hot: Option<Act>, mouse: Option<Point<Pixels>>, bounds: Bounds<Pixels>, hits: Vec<([f32; 4], Act)>,
+    edit: Option<Edit>,
 }
 
 /// The box being changed.
@@ -156,9 +187,7 @@ pub struct State {
     pub due: Option<Cmd>,
     pub copied: Option<String>,
     pub web: Option<String>,
-    /// Shoonya: how the login stands, a wish for its thread, and the folder of `.env`.
-    pub login: crate::login::Status,
-    pub call: Option<crate::login::Ask>,
+    /// The folder of the app.
     pub home: Option<PathBuf>,
     /// The data feed: its connections, what was asked of it last, names it does not know, and a wish for its thread.
     pub lines: BTreeMap<usize, Result<(), String>>,
@@ -180,8 +209,34 @@ pub struct State {
     pub scroll: f32,
     pub edit: Option<Edit>,
     pub today: i64,
+    /// First day whose expiry still trades: today, and from 15:30 on tomorrow.
+    pub live: i64,
+    /// Closing prices of the indices by the feed's name and day, and the day the present prices belong to.
+    pub closes: HashMap<String, BTreeMap<i64, Option<f64>>>,
+    pub session: i64,
+    /// The feed stands still since then.
+    pub quiet: Option<i64>,
+    /// What went wrong; the time now, in seconds from 1970; and since when the line to the feed is broken.
+    pub log: crate::glitch::Log,
+    pub now: i64,
+    pub broken: Option<i64>,
+    /// The check at the start while it is in view, and the day of the last one. Since it began: whether the feed's thread
+    /// has told if there is a feed, and whether the expiries came. And whether the settings came from their copy.
+    pub start: Option<crate::start::Start>,
+    pub checked: i64,
+    pub told: bool,
+    pub listed: bool,
+    pub healed: bool,
+    /// Columns of the containers.
+    pub cols: [view::Cols; 3],
     pub hot: Option<Act>,
     pub shown: usize,
+    /// The second window: whether it is open, the indices on its board, what it has for itself, and whether it is its
+    /// turn now.
+    pub more: bool,
+    pub boards: [bool; 3],
+    pub side: Option<Box<Side>>,
+    pub aside: bool,
     pub width: f32,
     /// Height of the rows in view, and of all rows; for a sheet also the widths.
     pub view: f32,
@@ -368,8 +423,6 @@ impl State {
             due: None,
             copied: None,
             web: None,
-            login: crate::login::Status::Off,
-            call: None,
             home: None,
             lines: BTreeMap::new(),
             want: HashSet::new(),
@@ -385,8 +438,25 @@ impl State {
             scroll: 0.,
             edit: None,
             today,
+            live: today,
+            closes: HashMap::new(),
+            session: today,
+            quiet: None,
+            log: Default::default(),
+            now: 0,
+            broken: None,
+            start: None,
+            checked: 0,
+            told: false,
+            listed: false,
+            healed: false,
+            cols: Default::default(),
             hot: None,
             shown: 3,
+            more: false,
+            boards: [true, true, false],
+            side: None,
+            aside: false,
             width: 0.,
             view: 0.,
             full: 0.,
@@ -402,12 +472,17 @@ impl State {
             stored: String::new(),
         };
         st.book.roll(today);
-        if let Some(t) = st.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
+        if let Some((t, healed)) = st.file.as_ref().and_then(|f| Self::read_file(f)) {
+            st.healed = healed;
             st.book.restore(&t);
             // Older files only tell whether the colours were those of Excel.
             let old = if t.lines().any(|l| l == "excel\ttrue") { "Excel" } else { "" };
             st.hue = crate::theme::hue(t.lines().find_map(|l| l.strip_prefix("colours\t")).unwrap_or(old));
             st.was = crate::theme::Theme::get(st.hue);
+            if let Some(l) = t.lines().find_map(|l| l.strip_prefix("more ratios\t")) {
+                st.more = l.starts_with("open");
+                st.boards = [0, 1, 2].map(|i: usize| l.split('\t').skip(1).any(|n| n == i.to_string()));
+            }
             for w in t.lines().filter_map(|l| l.strip_prefix("width\t")) {
                 let p: Vec<&str> = w.split('\t').collect();
                 if let [n, c, w] = p[..]
@@ -418,12 +493,21 @@ impl State {
                 }
             }
         }
-        st.stored = st.all_saved();
+        if st.healed {
+            st.save();
+        } else {
+            st.stored = st.all_saved();
+        }
         st
     }
     fn all_saved(&self) -> String {
         let mut t = self.book.saved();
         t += &format!("colours\t{}\n", HUES[self.hue].name);
+        if self.more || self.boards != [true, true, false] {
+            t += if self.more { "more ratios\topen" } else { "more ratios\tshut" };
+            (0..3).filter(|i| self.boards[*i]).for_each(|i| t += &format!("\t{i}"));
+            t.push('\n');
+        }
         for (i, tab) in self.book.tabs.iter().enumerate() {
             for c in &tab.wider {
                 t += &format!("width\t{}\t{c}\t{}\n", tab.name, self.book.width(i as u16, *c).round());
@@ -441,7 +525,14 @@ impl State {
         let new = f.with_extension("new");
         match std::fs::write(&new, &t).and_then(|()| std::fs::rename(&new, &f)) {
             Ok(()) => self.stored = t,
-            Err(e) => self.note = Some(format!("Your changes could not be saved: {e}")),
+            Err(e) => {
+                let t = format!("Your changes could not be saved: {e}");
+                // It is tried again with every change, but told once.
+                if self.log.list.last().is_none_or(|g| g.text != t) {
+                    self.log.add(self.now, &t);
+                }
+                self.note = Some(t);
+            }
         }
     }
 
@@ -476,20 +567,101 @@ impl State {
         Rng::new(self.sel.s, (self.sel.c, self.sel.r), self.end)
     }
 
+    // Ratios of the second window. The first two of each index stand in its container.
+
+    /// A fresh second window.
+    pub fn new_side(&mut self) {
+        let mut s = Side::default();
+        s.motion.on = self.motion.on;
+        self.side = Some(Box::new(s));
+    }
+    pub fn add_ratio(&mut self, i: usize, q: [i32; 2]) -> Result<(), String> {
+        let mut s = self.book.blocks[i].clone();
+        let name = view::called(&s.script).to_string();
+        if s.qty[2..].contains(&q) {
+            return Err(format!("{name} has {}:{} already", q[1], q[0]));
+        }
+        if s.qty.len() >= RATIOS {
+            return Err(format!("{} ratios are the most for {name}. Take one away first", RATIOS - 2));
+        }
+        s.qty.push(q);
+        self.say = Some(format!("{}:{} added to {name}", q[1], q[0]));
+        self.book.apply(Step::Block(i, s));
+        Ok(())
+    }
+    pub fn drop_ratio(&mut self, i: usize, g: usize) {
+        let mut s = self.book.blocks[i].clone();
+        if g >= 2 && g < s.qty.len() {
+            self.say = Some(format!("{} taken away. Ctrl+Z brings it back", s.ratio(g)));
+            s.qty.remove(g);
+            self.book.apply(Step::Block(i, s));
+        }
+    }
+    /// A click on the board.
+    fn click_board(&mut self, act: Act) {
+        (self.note, self.say, self.ask) = (None, None, None);
+        match act {
+            Act::Board(i) => {
+                self.boards[i] = !self.boards[i];
+                // One at least stays.
+                if self.boards == [false; 3] {
+                    self.boards[i] = true;
+                }
+            }
+            Act::Toggle(i, n) => match self.book.blocks[i].qty.iter().skip(2).position(|q| *q == [n, 1]) {
+                Some(g) => self.drop_ratio(i, g + 2),
+                None => self.note = self.add_ratio(i, [n, 1]).err(),
+            },
+            Act::Own(i) => self.due = Some(Cmd::AskRatio(i)),
+            Act::DropRatio(i, g) => self.drop_ratio(i, g),
+            Act::Edit(i, f) => self.open(i, f),
+            _ => {}
+        }
+    }
+    /// Keys of the board: they scroll, undo and redo.
+    fn key_board(&mut self, key: &str, control: bool, shift: bool) {
+        let page = (self.view - view::RH).max(view::RH);
+        let by = match key {
+            "z" | "y" if control => {
+                self.due = Some(if key == "y" || shift { Cmd::Redo } else { Cmd::Undo });
+                return;
+            }
+            "up" => -view::RH,
+            "down" => view::RH,
+            "pageup" => -page,
+            "pagedown" | "space" => page,
+            "home" => -self.full,
+            "end" => self.full,
+            _ => return,
+        };
+        self.turn(0., -by, self.motion.on);
+    }
+    /// Where the rows of this window begin.
+    fn rows_top(&self) -> f32 {
+        if self.aside { crate::board::rows_top() } else { view::rows_top() }
+    }
+
     // Boxes of the containers.
 
     fn open(&mut self, at: usize, field: Field) {
         let s = &self.book.blocks[at];
         let text = s.text(field);
-        let sel = s.choices(field, None, self.today).iter().position(|c| c.label == text).unwrap_or(0);
+        let sel = s.offer(field, None, self.today, self.live).iter().position(|c| c.label == text).unwrap_or(0);
         let top = sel.saturating_sub(view::LIST / 2);
         self.edit = Some(Edit { at, field, text, typed: false, sel, top });
-        let (c, r) = view::place(at, field);
-        self.select(Addr { s: self.book.ratio, c, r });
+        // The second window leaves the selection of the first alone.
+        if !self.aside {
+            let (c, r) = view::place(at, field);
+            self.select(Addr { s: self.book.ratio, c, r });
+        }
+    }
+    /// The container whose box is being changed, in this window or the other.
+    pub fn editing(&self) -> Option<usize> {
+        self.edit.as_ref().or(self.side.as_ref().and_then(|s| s.edit.as_ref())).map(|e| e.at)
     }
     fn set(&mut self, at: usize, field: Field, v: Val) {
         let mut s = self.book.blocks[at].clone();
-        s.set(field, v, self.today);
+        s.set(field, v, self.live);
         if s == self.book.blocks[at] {
             return;
         }
@@ -507,7 +679,7 @@ impl State {
             self.edit = None;
             return true;
         }
-        let list = s.choices(e.field, e.typed.then_some(e.text.as_str()), self.today);
+        let list = s.offer(e.field, e.typed.then_some(e.text.as_str()), self.today, self.live);
         let Some(c) = list.into_iter().nth(n) else { return false };
         let (at, field) = (e.at, e.field);
         self.edit = None;
@@ -519,6 +691,7 @@ impl State {
         let Some(e) = self.edit.take() else { return };
         if e.typed
             && let Some(v) = self.book.blocks[e.at].complete(e.field, &e.text, self.today)
+            && !matches!(v, Val::Day(d) if d < self.live)
         {
             self.set(e.at, e.field, v);
         }
@@ -806,6 +979,12 @@ impl State {
 
     pub fn click(&mut self, at: Point<Pixels>, count: usize, shift: bool) {
         let act = self.find(at);
+        if self.start.is_some() && !self.aside {
+            if act == Some(Act::Open) {
+                self.start = None;
+            }
+            return;
+        }
         (self.note, self.say) = (None, None);
         if self.menu.is_some() {
             match act {
@@ -861,10 +1040,16 @@ impl State {
         if self.edit.as_ref().is_some_and(|e| act == Some(Act::Edit(e.at, e.field))) {
             return;
         }
-        self.leave();
-        self.going = None;
+        if self.aside && act != Some(Act::Bar) {
+            self.leave();
+            return self.click_board(act.unwrap_or(Act::None));
+        }
+        if !self.aside {
+            self.leave();
+            self.going = None;
+        }
         let (x, y) = self.local(at);
-        if self.typing.is_some() {
+        if self.typing.is_some() && !self.aside {
             let cell = match act {
                 Some(Act::Cell(s, c, r)) if s == self.tab => Some(((c, r), (c, r))),
                 Some(Act::Edit(i, f)) => Some((view::place(i, f), view::place(i, f))),
@@ -959,7 +1144,7 @@ impl State {
             }
             Some(Act::Goto) => self.going = Some(String::new()),
             Some(Act::Bar) => {
-                let y = y - view::rows_top();
+                let y = y - self.rows_top();
                 let (len, from) = view::bar(self.view, self.full, self.scroll);
                 let hold = if (from..from + len).contains(&y) { y - from } else { len / 2. };
                 self.grab = Some(Grab::Bar(hold));
@@ -1027,7 +1212,7 @@ impl State {
                 self.book.tabs[self.tab as usize].widths.insert(c, w);
                 self.book.tabs[self.tab as usize].wider.insert(c);
             }
-            Some(Grab::Bar(hold)) => self.scroll = to(hold, y - view::rows_top(), self.view, self.full),
+            Some(Grab::Bar(hold)) => self.scroll = to(hold, y - self.rows_top(), self.view, self.full),
             Some(Grab::Tall(hold)) => self.over = to(hold, y - grid::TOP, self.sheet_view.1, self.sheet_full.1),
             Some(Grab::Wide(hold)) => self.left = to(hold, x - grid::LEFT, self.sheet_view.0, self.sheet_full.0),
             None => {}
@@ -1057,8 +1242,8 @@ impl State {
     }
     /// Scrolls by a turn of the wheel, on the way for a few frames when `smooth`.
     fn turn(&mut self, dx: f32, dy: f32, smooth: bool) {
-        let of = self.tab;
-        let ratio = self.tab == self.book.ratio;
+        let of = if self.aside { self.book.ratio } else { self.tab };
+        let ratio = of == self.book.ratio;
         let end = if ratio {
             (0., self.full - self.view)
         } else {
@@ -1135,6 +1320,13 @@ impl State {
 
     /// Next or previous box, going on into the next container.
     fn next_box(&mut self, at: usize, field: Field, back: bool) {
+        if self.aside {
+            // Those of one panel: the seven of the index, then two for each of its further ratios.
+            let more = (2..self.book.blocks[at].qty.len() as u8).flat_map(|g| [Field::Qty(g, 0), Field::Qty(g, 1)]);
+            let list: Vec<Field> = FIELDS[..7].iter().copied().chain(more).collect();
+            let now = list.iter().position(|f| *f == field).unwrap_or(0);
+            return self.open(at, list[(now + if back { list.len() - 1 } else { 1 }) % list.len()]);
+        }
         let n = self.shown * FIELDS.len();
         let now = at * FIELDS.len() + FIELDS.iter().position(|f| *f == field).unwrap_or(0);
         let to = (now + if back { n - 1 } else { 1 }) % n;
@@ -1143,6 +1335,12 @@ impl State {
 
     pub fn key(&mut self, e: &KeyDownEvent, paste: impl FnOnce() -> Option<String>) -> Option<String> {
         let k = &e.keystroke;
+        if self.start.is_some() && !self.aside {
+            if matches!(k.key.as_str(), "escape" | "enter") {
+                self.start = None;
+            }
+            return None;
+        }
         let m = &k.modifiers;
         let typed = if m.control || m.alt || m.platform {
             None
@@ -1187,6 +1385,15 @@ impl State {
             let typed =
                 if m.control && key == "v" { paste().map(|t| t.replace(['\r', '\n', '\t'], " ")) } else { typed };
             self.key_ask(key, m.shift, m.control, typed);
+            return None;
+        }
+        if self.aside {
+            if self.edit.is_some() {
+                self.key_box(&k.key, m.shift, if m.control && k.key == "v" { paste() } else { typed });
+                return None;
+            }
+            (self.note, self.say) = (None, None);
+            self.key_board(key, m.control, shift);
             return None;
         }
         if self.going.is_some() {
@@ -1601,7 +1808,7 @@ impl State {
             "up" | "down" => {
                 let typed = ed.typed.then_some(ed.text.as_str());
                 let s = &self.book.blocks[ed.at];
-                let len = s.choices(ed.field, typed, self.today).len();
+                let len = s.offer(ed.field, typed, self.today, self.live).len();
                 if len == 0 {
                     return;
                 }
@@ -1609,7 +1816,7 @@ impl State {
                 ed.top = ed.top.clamp((ed.sel + 1).saturating_sub(view::LIST), ed.sel);
                 if !ed.typed {
                     // Show the line reached, so Enter takes what is seen.
-                    ed.text = s.choices(ed.field, None, self.today)[ed.sel].label.clone();
+                    ed.text = s.offer(ed.field, None, self.today, self.live)[ed.sel].label.clone();
                 }
             }
             "backspace" | "delete" => {

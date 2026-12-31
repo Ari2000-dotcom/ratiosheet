@@ -1,0 +1,7 @@
+# The exe runs on any Windows 10 or 11 PC without the Visual C++ package, and says nothing about the PC it was built on.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  "-Ctarget-feature=+crt-static",
+  '--remap-path-prefix=C:\Users\optio\.cargo=cargo',
+  '--remap-path-prefix=C:\Users\optio\.rustup=rustup',
+]

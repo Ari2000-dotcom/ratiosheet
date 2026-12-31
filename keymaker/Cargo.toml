@@ -1,0 +1,16 @@
+# The owner's key maker. It is never handed on: whoever has it and its secret can open every copy of Ratio.
+[package]
+name = "keymaker"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ring = "0.17"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+
+[profile.release]
+strip = "symbols"
+panic = "abort"

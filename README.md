@@ -1,7 +1,7 @@
 # Ratio
 
-The RATIO workbook as a Windows desktop app. Rust and GPUI, the same as Quantdesk. It logs in to Shoonya
-by itself and shows live prices from your own data feed. There are no orders.
+The RATIO workbook as a Windows desktop app. Rust and GPUI, the same as Quantdesk. Its prices come from the
+user's own data feed.
 
 ## Use
 The RATIO tab holds three fixed containers. Click any underlined box, then type or pick from its list. Enter takes the marked line, Tab goes to the next box,
@@ -10,6 +10,12 @@ Esc cancels. Clicking elsewhere keeps the typed value only if it is complete.
 - Rows cover exactly Start to End, both legs inside. Puts list upwards from the lower, calls downwards from the
   higher. Excel ignores the far end and always lists 80 rows.
 - Strikes that appear when a script is picked are only a starting point.
+- Marks: the best average is filled and stands out; a dip between two rows is soft, as it is common. A best rise of 0, as
+  when the market is closed and bid and ask are the same, is not marked, unlike in the Excel file.
+- The containers fill the window, and each column is as wide as its numbers need; in a small window the letters get
+  smaller instead of running into each other.
+- An expiry that is over is never kept: from 15:30 on its last day, and at every start, the next one takes its place, also
+  for days chosen by hand in Sheet3. The strikes stay as they are.
 - Expiry lists follow the weekly or monthly weekday and the fixed national holidays. Replace them with the
   broker's contract list when it is connected.
 
@@ -52,9 +58,48 @@ The tools stand in the title bar; the right button opens a menu on cells, column
   cells, conditional colours outside RATIO, macros. Functions left out: CUBE, FORECAST.ETS, ODDF/ODDL, GETPIVOTDATA,
   GROUPBY, PIVOTBY, WEBSERVICE, FILTERXML, STOCKHISTORY, IMAGE and a few of the like.
 
+## More ratios: the second window
+**More ratios** in the title bar opens a second window; with a second monitor it fills that one. Tick the indices to
+compare at its top. It looks and works like the containers of the first window: the same boxes for symbol, expiry, type,
+start, end, step and diff, which change both windows, the same rows and marks. Beside the spot price one click on 1:2 to
+1:10 adds a ratio, one more click or its x takes it away; **Other** takes any ratio, such as 2:5. Up to four for each
+index, each with bid, ask and EXP, and their numbers can be changed in row 6. Ctrl+Z brings back what was taken away. The
+ratios, and whether the window was open, are kept for the next start.
+
+They stand in RATIO right of each container, columns EC to EN and so on; helpers in EU to FL.
+
+## Product keys
+Ratio opens only on a PC that has a key of its own. Without one it shows nothing but the lock: the machine ID of the PC and
+a field for the key.
+- The machine ID comes from the numbers of the mainboard and of Windows. It changes when Windows is installed anew.
+- The owner's key maker (`keymaker/`, a program of its own) signs the ID and a last day (Ed25519). Ratio holds only the
+  public half of the secret: it can check keys, not make them.
+- An accepted key is kept encrypted by Windows for this user (`%LOCALAPPDATA%\Ratio\key.dat`), not next to the app.
+- There is no server: a key given for ever cannot be taken back, so give a number of days where that matters. As with
+  every program that runs on somebody else's PC, a skilled person could change the exe itself.
+- Never hand on the key maker, its secret or its backup. Exe files from before the keys open everywhere.
+
+## The check at the start
+At every start Ratio loads and checks itself step by step: sheets and formulas, your settings, the data feed, expiries,
+the prices of all strikes, the closes of the day before, and the numbers against the prices. It opens as soon as all is
+done, after 20 seconds at the latest; **Open now**, Esc or Enter opens it at once. What is not in order stands in the list
+of glitches. When the app stays open overnight the check runs again at 8:55. After a good start a copy of the settings is
+kept in `Ratio-saved-copy.txt`; if the settings file is ever damaged, the copy takes its place.
+
+## Glitches
+**Glitches** in the title bar lists what went wrong and when, with the number of new ones: the line to the feed broke and
+came back, the feed stood still, the app stood still (or the PC slept), changes could not be saved, the app was not closed
+as usual. The whole list is in `Ratio-glitches.txt` next to the app, a crash too.
+
 ## Synthetic future
 Every number is a cell of the SYNTHETIC tab: ATM strike + CE mid - PE mid, as in Sheet1; Buy is strike + CE ask - PE
 bid, Sell is strike + CE bid - PE ask, at ATM and two strikes either side.
+
+## Spot, straddles and India VIX
+The strip above the containers shows for each of them the spot price and the straddles at ATM and two strikes either side,
+CE mid + PE mid, with the lowest marked. Under each spot price stands how far it is above or below the close of the trading
+day before, in points and percent, green or red; the closes come from the feed's history. At the right end stands India VIX from the data feed. The straddles are cells of
+the SYNTHETIC tab, India VIX stands under the index prices in MarketWatch (AW9).
 
 ## Live prices from the data feed
 - Click the price item in the title bar, then "Address of your data feed", and type the website of the hub (project
@@ -69,27 +114,13 @@ bid, Sell is strike + CE bid - PE ask, at ATM and two strikes either side.
   lists the real ones; a choice goes to all rows that belong together. Days not chosen by hand move on to the next two weeks.
 - With a feed no sample price is ever shown. 4 seconds after the feed is lost its prices become dashes, and Ratio
   connects again by itself.
-- With a feed Ratio logs in to Shoonya only when told to, as the hub is logged in already.
+- In market hours, when no new price came for 90 seconds although the line stands, the containers and the title bar say so.
+- After 9:15 bid and ask of the day before are dashes until the first new ones come.
+- Expiries are read again every half hour, and a strike the exchange did not list is asked for again every 10 minutes, so
+  the app can stay open for days.
+- Ratio never logs in to a broker; only the hub does.
 - Test with the real hub: start it with `loadtest/config.toml` changed to give real contracts made-up prices, then run
   the ignored test `real_hub`.
-
-## Login to Shoonya
-Click Shoonya in the title bar, then Login details: Notepad opens `.env`, which stands next to `Ratio.exe`. Fill in the five
-values and save. From then on the app logs in by itself, at every start and again after 24 hours.
-
-- Needed at Shoonya: API access, and the fixed IP address of the internet line registered under API Key Generation.
-  Client ID and Secret Code stand there too. The TOTP key is shown once at Profile, Security, TOTP Setup.
-- `.env` stays on this PC and only this Windows user can open it, but it is plain text: do not send or copy it.
-  `Ratio-login.dat` holds the login of the day, locked by Windows. Git leaves these and the VPS key out.
-- How: Shoonya's own page opens in a window that is not shown, is filled in, and gives a one-time code, which is
-  changed for a token (their pages "Python Authentication" and "Manual Authentication"). That window can reach no address
-  but Shoonya's. If they change the page, "Log in by hand" shows it; `cargo test real_page -- --ignored` tells whether it changed.
-- Through a VPS, when Shoonya knows the VPS's IP address and not that of this PC: click Shoonya, then Set up the VPS, and
-  follow `VPS-setup.txt`. Windows' own ssh then holds an encrypted line (`src/tunnel.rs`), and the login page and all calls
-  go through it, never the straight way. The key `Ratio-vps-key` can only lead to api.shoonya.com; it opens nothing on
-  the VPS. The VPS cannot read what passes. Measured here: the line itself adds about 0.3 ms.
-- Details that Shoonya refused are not sent again until `.env` is changed or Log in now is chosen, as too many wrong
-  logins can lock an account.
 
 ## Prices
 Sample prices (NIFTY 29-12-26, saved by Quantdesk on 24 Dec 2026) stand in MarketWatch from row 4738; the title bar
@@ -120,18 +151,21 @@ Changes are kept in `Ratio-saved.txt` next to the app. The Excel file itself is 
 | `src/state.rs` | Selection, typing, mouse and keys |
 | `src/grid.rs` | Formula bar, sheet grid, tabs, function list |
 | `src/sheet.rs`, `src/view.rs` | Containers: boxes and lists, drawing |
+| `src/board.rs` | The second window with more ratios |
+| `src/glitch.rs` | The list of what went wrong |
+| `src/start.rs` | The check at the start and in the morning |
+| `src/license.rs`, `src/lock.rs` | Product keys; what is shown without one |
+| `src/helper.rs` | The thread that does all calculations |
 | `src/track.rs`, `src/motion.rs` | Which cells hang on which; movements |
 | `src/feed.rs` | Live prices from the data feed |
 | `src/sieve.rs`, `src/flow.rs` | Filters; rows and columns gliding to new places |
 | `src/chain.rs` | Sheet3: its prices and the list of expiries |
-| `src/env.rs`, `src/login.rs`, `src/page.rs`, `src/tunnel.rs` | Login details, login to Shoonya, their page in a hidden window, the line through the VPS |
 | `src/main.rs`, `src/draw.rs`, `src/theme.rs` | Window, drawing calls, colours |
 | `assets/icon.py`, `build.rs` | Draws the icon; puts it into the exe |
 | `src/tests.rs` | Checks, among them 918 formulas and 251 inserts, deletes and renames against the real Excel (`assets/*_check*.tsv`) |
-| `src/login_tests.rs` | Checks of the login against a pretended Shoonya on this PC |
 | `assets/book.txt` | The sheets of RATIO.xls |
 
-Build: `cargo build --release`. Test: `cargo test`. Options: `--size 1600 900`, `--colours Warm-night`, `--behind`, `--fresh`
-(neither reads nor keeps changes, no login), `--still` (no movements), `--time` (prints how long each drawing takes).
+Build: `cargo build --release`; the key maker: the same in `keymaker/`. Test: `cargo test`. Options: `--size 1600 900`, `--colours Warm-night`, `--behind`, `--fresh`
+(neither reads nor keeps changes, no feed), `--still` (no movements), `--time` (prints how long each drawing takes).
 
 The font is Hanken Grotesk, SIL Open Font License 1.1, https://github.com/marcologous/hanken-grotesk

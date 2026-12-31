@@ -14,6 +14,8 @@ pub struct Theme {
     pub dim: Hsla,
     pub focus: Hsla,
     pub bad: Hsla,
+    /// For a price that has gone up; `bad` is for down.
+    pub good: Hsla,
     /// Column names, then the boxes under them.
     pub head: [Hsla; 2],
     pub input: [Hsla; 2],
@@ -23,6 +25,8 @@ pub struct Theme {
     pub pair: [Hsla; 2],
     /// Each ratio: strong background, its ink, cell background, cell ink, grid line.
     pub ratio: [[Hsla; 5]; 2],
+    /// The lowest straddle, on the ground of the best values.
+    pub low: [Hsla; 2],
     /// Lights of the Excel file, background and ink: best value, best step from row to row, a dip between two rows.
     pub lights: [[Hsla; 2]; 3],
     veil: f32,
@@ -200,6 +204,7 @@ impl Theme {
             dim: mix(a.dim, b.dim),
             focus: mix(a.focus, b.focus),
             bad: mix(a.bad, b.bad),
+            good: mix(a.good, b.good),
             head: two(a.head, b.head),
             input: two(a.input, b.input),
             best: two(a.best, b.best),
@@ -207,6 +212,7 @@ impl Theme {
             pair: two(a.pair, b.pair),
             ratio: std::array::from_fn(|g| std::array::from_fn(|i| mix(a.ratio[g][i], b.ratio[g][i]))),
             lights: std::array::from_fn(|i| two(a.lights[i], b.lights[i])),
+            low: two(a.low, b.low),
             veil: a.veil + (b.veil - a.veil) * k,
         }
     }
@@ -215,9 +221,10 @@ impl Theme {
         if self.veil > 0. { mix(rgb(c).into(), self.pane, self.veil) } else { rgb(c).into() }
     }
     pub fn get(n: usize) -> Self {
-        let Hue { table: c, veil, .. } = &HUES[n.min(HUES.len() - 1)];
+        let Hue { table: c, veil, light, .. } = &HUES[n.min(HUES.len() - 1)];
         let h = |i: usize| Hsla::from(rgb(c[i]));
         let two = |i| [h(i), h(i + 1)];
+        let good = Hsla::from(rgb(if *light { 0x1c6433 } else { 0x86d39a }));
         Self {
             bg: h(0),
             pane: h(1),
@@ -229,6 +236,7 @@ impl Theme {
             dim: h(7),
             focus: h(8),
             bad: h(9),
+            good,
             head: two(10),
             input: two(12),
             best: two(14),
@@ -236,6 +244,8 @@ impl Theme {
             pair: two(18),
             ratio: [std::array::from_fn(|i| h(20 + i)), std::array::from_fn(|i| h(25 + i))],
             lights: [two(30), two(32), two(34)],
+            // On a pale set the pointer's colour does not stand out from the ground: there it is turned round.
+            low: if *light { [h(15), h(14)] } else { [h(8).opacity(0.14), h(8)] },
             veil: *veil,
         }
     }

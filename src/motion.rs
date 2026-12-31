@@ -16,6 +16,8 @@ pub enum Id {
     Tab(u16),
     Slider(u8),
     Box(usize, u32, u32),
+    /// Buttons of the board: index and ratio.
+    Pick(usize, i32),
     /// Left edge and width of the mark on the active tab.
     Mark(u8),
     /// Sheet, and one of the four numbers of the frame round the selection.
@@ -74,6 +76,10 @@ impl Motion {
     /// Must another frame follow?
     pub fn busy(&self) -> bool {
         self.busy.get()
+    }
+    /// Asks for another frame.
+    pub fn stir(&self) {
+        self.busy.set(self.on);
     }
     fn part(&self, tau: f32) -> f32 {
         1. - (-self.dt.get() / tau).exp()

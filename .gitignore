@@ -10,3 +10,9 @@ Ratio-saved*.txt
 Ratio.exe
 Ratio-old*.exe
 *.log
+Ratio-glitches.txt
+
+/keymaker/target
+Secret*.dat
+Ratio key backup.txt
+Keys given.txt

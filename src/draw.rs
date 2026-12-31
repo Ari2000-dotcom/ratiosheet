@@ -91,7 +91,10 @@ impl Painter<'_> {
             underline: None,
             strikethrough: None,
         };
-        self.w.text_system().shape_line(SharedString::new(s), px(st.0), &[run], None)
+        // Letters of every size that was ever drawn stay in memory. Sizes made to fit a number would be new ones all day,
+        // so there are only steps of a quarter.
+        let size = (st.0 * 4. + 0.01).floor() / 4.;
+        self.w.text_system().shape_line(SharedString::new(s), px(size), &[run], None)
     }
     pub fn width(&self, s: &str, st: St) -> f32 {
         f32::from(self.shape(s, st).width())

@@ -339,6 +339,19 @@ fn live_prices_all_the_way() {
     // The index 25280.4 gives 25300 as ATM: strike + call ask - put bid.
     let c = price("quote:nse:nifty:2026-12-29:25300:CE");
     assert!(near(&synth(st, 7, 2), 25300.) && near(&synth(st, 7, 7), 25300. + c.1 - q(25300).0));
+    // Straddle: call and put of one strike, each halfway between bid and ask; the lowest of the five beside it.
+    let mid = |k: i32, kind: &str| {
+        let p = price(&format!("quote:nse:nifty:2026-12-29:{k}:{kind}"));
+        (p.0 + p.1) / 2.
+    };
+    let five: Vec<f64> = (0..5).map(|n| 25200 + 50 * n).map(|k| mid(k, "CE") + mid(k, "PE")).collect();
+    for (n, want) in five.iter().enumerate() {
+        assert!(near(&synth(st, 5 + n as u32, 9), *want), "{n} {want}");
+    }
+    assert!(near(&synth(st, 2, 9), five.iter().copied().fold(f64::MAX, f64::min)));
+    // India VIX comes with the index prices.
+    let vix = st.book.vix();
+    assert!(hub.subs().contains(feed::VIX) && near(&st.book.get(vix), 25280.4));
     let n = st.feed_note("NIFTY", days(2026, 12, 29)).unwrap();
     assert!(n.0.starts_with("Live 13:30:00") && !n.1, "{n:?}");
     // After 15:30 the last traded price stands in for both, at once; at 9:15 bid and ask are back.
@@ -492,4 +505,221 @@ fn real_websites() {
         println!("{site}: {:?}", r.st.feed_status());
         assert!(ok, "{site}");
     }
+}
+
+/// No container keeps an expiry that is over: at the start, at 15:30 of its last day, and after an undo.
+#[test]
+fn an_expiry_that_is_over_gives_way_to_the_next() {
+    let mut st = state();
+    let at = |y, m, d, h: i64, min: i64| days(y, m, d) * 86400 + h * 3600 + min * 60 - 19800;
+    // Saved long ago: the container of 16-07-26 opens with the next one.
+    st.clock(at(2026, 12, 28, 10, 0));
+    let of = |st: &State| [0, 1, 2].map(|i| st.book.blocks[i].expiry);
+    assert_eq!(of(&st), [days(2026, 12, 31), days(2026, 12, 29), days(2026, 12, 29)]);
+    // On its last day it trades until 15:30.
+    st.clock(at(2026, 12, 29, 15, 29));
+    assert_eq!(of(&st)[1], days(2026, 12, 29));
+    assert!(st.clock(at(2026, 12, 29, 15, 30)));
+    assert_eq!(of(&st), [days(2026, 12, 31), days(2027, 1, 5), days(2027, 1, 25)]);
+    let s = st.book.blocks[1].clone();
+    let list = s.offer(crate::sheet::Field::Expiry, None, st.today, st.live);
+    assert!(list[0].label == "05-01-27" && list[0].hint == "7 days");
+    assert!(s.offer(crate::sheet::Field::Expiry, Some("29-12-26"), st.today, st.live).is_empty());
+    // The strikes stay, and an undo does not bring the old day back.
+    assert_eq!((s.start, s.end), (25500, 24000));
+    let mut old = s.clone();
+    old.expiry = days(2026, 12, 29);
+    st.book.apply(crate::book::Step::Block(1, old));
+    st.clock(at(2026, 12, 29, 15, 31));
+    assert_eq!(of(&st)[1], days(2027, 1, 5));
+    // A later one the user chose stays; a day chosen in Sheet3 goes on when it is over.
+    let mut far = s;
+    far.expiry = days(2027, 1, 12);
+    st.book.apply(crate::book::Step::Block(1, far));
+    let a = Addr { s: st.book.tab("Sheet3").unwrap(), c: crate::calc::column("E").unwrap(), r: 20 };
+    st.go(a.s);
+    st.visit(a);
+    st.set_day(days(2027, 1, 1));
+    st.clock(at(2027, 1, 1, 9, 0));
+    assert_eq!((of(&st)[1], st.book.day(a)), (days(2027, 1, 12), Some(days(2027, 1, 1))));
+    st.clock(at(2027, 1, 2, 9, 0));
+    assert!(st.book.day(a).unwrap() >= days(2027, 1, 7));
+}
+
+/// The change of an index is counted from the close of the trading day before the one its price belongs to.
+#[test]
+fn change_since_the_day_before() {
+    let mut st = state();
+    st.book.set_live(true);
+    let at = |d: i64, h: i64, min: i64| days(2026, 12, d) * 86400 + h * 3600 + min * 60 - 19800;
+    let hist = |d: &str, c: &str| {
+        heard(&format!(r#"{{"t":"hist","req":"close nse:nifty","day":"{d}","src":"x","candles":{c}}}"#))
+    };
+    let candle = |c: f64| format!("[[1,2.0,3.0,1.0,{c},5]]");
+    for (d, c) in [("2026-12-24", 25000.), ("2026-12-28", 25200.), ("2026-12-29", 25100.), ("2026-12-30", 25300.)] {
+        st.feed_news(hist(d, &candle(c)));
+    }
+    st.feed_news(hist("2026-12-25", "[]"));
+    let by = |st: &State, last: f64| st.change("quote:nse:nifty", last).map(|c| c.0.round());
+    // In the session and in the evening from the day before; before 9:00 the prices are still those of the last session.
+    for (d, h, m, want) in [(30, 10, 0, 200.), (30, 20, 0, 200.), (31, 8, 0, 200.), (31, 9, 20, 0.)] {
+        st.clock(at(d, h, m));
+        assert_eq!(by(&st, 25300.), Some(want), "{d} {h}:{m}");
+    }
+    let c = st.change("quote:nse:nifty", 25553.).unwrap();
+    assert!((c.0 - 253.).abs() < 1e-9 && (c.1 - 1.).abs() < 1e-9);
+    // Monday counts from Thursday, as Friday the 25th was a holiday; on that evening Thursday's own change stands.
+    st.clock(at(28, 11, 0));
+    assert_eq!(by(&st, 25200.), Some(200.));
+    st.feed_news(hist("2026-12-23", &candle(24900.)));
+    st.clock(at(25, 20, 0));
+    assert_eq!(by(&st, 25000.), Some(100.));
+    // The evening of the 31st: its close is not in the history yet. The price tells whether there was trading.
+    st.feed_news(hist("2026-12-31", "[]"));
+    st.feed_wants();
+    st.clock(at(31, 20, 0));
+    for (last, want) in [(25500., 200.), (25305., 205.)] {
+        let q = feed::Quote { last: Some(last), at: 1, ..Default::default() };
+        st.feed_news(vec![News::Price("quote:nse:nifty".into(), q)]);
+        assert_eq!(by(&st, last), Some(want));
+    }
+    // India VIX, from the last minute that has it; and nothing where no close is known.
+    st.feed_news(heard(
+        r#"{"t":"straddle_history","req":"vix","date":"2026-12-30","bars":[{"t":1,"vix":13.0},{"t":2,"vix":13.35},{"t":3,"vix":null}]}"#,
+    ));
+    st.clock(at(31, 11, 0));
+    assert!((st.change(feed::VIX, 13.37).unwrap().0 - 0.02).abs() < 1e-9);
+    assert!(st.change("quote:bse:sensex", 1.).is_none());
+    // Six indices, and three past weekdays for India VIX.
+    let ask = feed::closes(days(2026, 12, 28), Some(days(2026, 12, 29)));
+    let past: Vec<&str> = ask.iter().filter_map(|a| a["date"].as_str()).collect();
+    assert_eq!((ask.len(), past), (9, vec!["2026-12-25", "2026-12-24", "2026-12-23"]));
+}
+
+/// The market is open and the line stands, but the hub's broker sends nothing any more; and the morning after.
+#[test]
+fn an_old_price_is_never_taken_for_a_live_one() {
+    let mut st = state();
+    // Tuesday, 29 December 2026, 10:00 in India.
+    let ten = days(2026, 12, 29) * 86400 + 10 * 3600 - 19800;
+    st.clock(ten);
+    st.feed_news(vec![News::Set(true), News::Line(0, Ok(()))]);
+    let s = st.book.blocks[1].clone();
+    let list: Vec<String> = st.want.iter().filter(|t| t.contains(":nifty:")).cloned().collect();
+    let prices = |at: i64| -> Vec<News> {
+        let q = feed::Quote { bid: Some(10.), ask: Some(12.), last: Some(11.), at: at * 1000, ..Default::default() };
+        list.iter().map(|t| News::Price(t.clone(), q)).collect()
+    };
+    st.feed_news(prices(ten));
+    st.clock(ten + 60);
+    assert!(st.quiet.is_none() && st.feed_note("NIFTY", s.expiry).unwrap().0.starts_with("Live 10:00"));
+    assert!(st.clock(ten + 91), "the window is drawn again");
+    let (text, bad) = st.feed_note("NIFTY", s.expiry).unwrap();
+    assert!(bad && text.ends_with("since 10:00:00"), "{text}");
+    st.feed_news(prices(ten + 100));
+    st.clock(ten + 101);
+    assert!(st.quiet.is_none());
+
+    // Each of these is written down, once.
+    let told = |st: &State| st.log.list.iter().map(|g| g.text.clone()).collect::<Vec<_>>();
+    let all = told(&st);
+    assert!(all.iter().any(|t| t.starts_with("No new price")) && all.last().unwrap().starts_with("New prices again"));
+    let n = all.len();
+    st.feed_news(vec![News::Line(0, Err("".into()))]);
+    for _ in 0..5 {
+        st.feed_news(vec![News::Line(0, Err("The VPS is off".into()))]);
+    }
+    st.clock(ten + 102);
+    st.feed_news(vec![News::Line(0, Ok(()))]);
+    assert_eq!(
+        told(&st)[n..],
+        ["The connection to the feed broke", "The VPS is off", "Feed connected again after 1 second"]
+    );
+
+    // Over night: the last price stands in until 9:15. Then yesterday's bid and ask are gone until new ones come.
+    let next = ten + 86400 - 2700;
+    st.clock(next - 1);
+    let day = st.book.blocks[1].expiry;
+    st.feed_wants();
+    let list: Vec<String> = st.want.iter().filter(|t| t.contains(":nifty:")).cloned().collect();
+    let q =
+        |at: i64| feed::Quote { bid: Some(10.), ask: Some(12.), last: Some(11.), at: at * 1000, ..Default::default() };
+    st.feed_news(list.iter().map(|t| News::Price(t.clone(), q(ten))).collect());
+    assert!(day > days(2026, 12, 29) && matches!(cell(&mut st, "DW", 7), V::Num(_)));
+    st.clock(next);
+    assert!(matches!(cell(&mut st, "DW", 7), V::Err(E::Na)));
+    st.feed_news(list.iter().map(|t| News::Price(t.clone(), q(next + 1))).collect());
+    assert!(matches!(cell(&mut st, "DW", 7), V::Num(_)));
+
+    // A strike that is listed later is no longer unknown once it has a price.
+    st.feed_news(vec![News::Bad(list[0].clone())]);
+    assert!(st.unknown.contains(&list[0]));
+    st.feed_news(vec![News::Price(list[0].clone(), q(next + 2))]);
+    assert!(st.unknown.is_empty());
+}
+
+/// The check at the start goes through all steps with a feed, and finds a number that is wrong.
+#[test]
+fn the_start_loads_and_checks_everything() {
+    let hub = Hub::start();
+    let mut r = Run::new("start", &format!("127.0.0.1:{}", hub.port), "");
+    r.st.home = Some(r.dir.clone());
+    r.st.begin_start(false);
+    let found = |st: &State| st.start.as_ref().map(|s| s.found.clone()).unwrap_or_default();
+    let steps = crate::start::STEPS.len();
+    let done = r.until(12., &|st| {
+        // What the pretended hub does not tell.
+        if st.told {
+            st.listed = true;
+            let day = st.session - 1;
+            st.closes.entry("quote:nse:nifty".into()).or_default().insert(day, Some(25000.));
+        }
+        // An expired container is another matter.
+        st.book.blocks[0].expiry = st.book.blocks[0].expiry.max(st.live);
+        st.go_on();
+        found(st).len() == steps
+    });
+    let all = found(&r.st);
+    assert!(done, "{all:?}");
+    assert!(all.iter().all(|f| matches!(f, crate::start::Found::Good(_))), "{all:?}");
+    assert!(r.st.log.list.is_empty());
+    let (right, wrong) = r.st.compare();
+    assert!(right > 50 && wrong.is_none(), "{right} {wrong:?}");
+    // It goes by itself.
+    assert!(r.until(5., &|st| {
+        st.go_on();
+        st.start.is_none()
+    }));
+    // A price that does not reach the cells is found.
+    let s = r.st.book.blocks[1].clone();
+    let topic = feed::Contract { script: s.script.clone(), day: s.expiry, strike: s.pairs()[0].0, put: s.put }.topic();
+    if let Some(q) = r.st.book.live.as_mut().and_then(|l| l.quotes.get_mut(&topic)) {
+        (q.bid, q.ask, q.last) = (Some(1.), Some(2.), Some(3.));
+    }
+    assert!(r.st.compare().1.is_some_and(|w| w.starts_with("NIFTY")));
+}
+
+/// Without a feed that answers the app opens all the same, and says what is missing. And the next morning.
+#[test]
+fn the_start_never_holds_up() {
+    let mut r = Run::new("start-off", "127.0.0.1:9", "");
+    r.st.home = Some(r.dir.clone());
+    r.st.begin_start(false);
+    let from = Instant::now();
+    assert!(r.until(35., &|st| {
+        st.go_on();
+        st.start.is_none()
+    }));
+    let took = from.elapsed().as_secs();
+    assert!((20..30).contains(&took), "{took}");
+    assert!(r.st.log.list.iter().any(|g| g.text.contains("Data feed")));
+    // Left open over night: at 8:55 it begins again, once.
+    let day = r.st.today + 1;
+    r.st.clock(day * 86400 + 8 * 3600 - 19800);
+    assert!(r.st.start.is_none());
+    r.st.clock(day * 86400 + 9 * 3600 - 19800);
+    assert!(r.st.start.is_some() && r.st.checked == day);
+    r.st.start = None;
+    r.st.clock(day * 86400 + 10 * 3600 - 19800);
+    assert!(r.st.start.is_none());
 }

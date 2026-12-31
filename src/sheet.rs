@@ -31,8 +31,11 @@ pub enum Field {
     Qty(u8, u8),
 }
 use Field::*;
+/// The boxes of a container. Ratios from the third on stand on the board and have none.
 pub const FIELDS: [Field; 11] =
     [Script, Expiry, Kind, Start, End, Step, Diff, Qty(0, 0), Qty(0, 1), Qty(1, 0), Qty(1, 1)];
+/// Most ratios side by side in one container, as the block in the sheet has room for so many.
+pub const RATIOS: usize = 6;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Val {
@@ -59,7 +62,8 @@ pub struct Sheet {
     pub end: i32,
     pub step: i32,
     pub diff: i32,
-    pub qty: [[i32; 2]; 2],
+    /// For each ratio how many of the first strike are sold and of the second bought: 1:4 is [4, 1].
+    pub qty: Vec<[i32; 2]>,
 }
 
 impl Sheet {
@@ -73,7 +77,7 @@ impl Sheet {
             end: 73000,
             step: 500,
             diff: 500,
-            qty: [[2, 1], [3, 1]],
+            qty: vec![[2, 1], [3, 1]],
         }
     }
     pub fn starter(script: &str, put: bool, today: i64) -> Self {
@@ -95,6 +99,14 @@ impl Sheet {
             .collect()
     }
 
+    /// 0 for a ratio that is no longer there.
+    fn leg(&self, g: u8, l: u8) -> i32 {
+        self.qty.get(g as usize).map_or(0, |q| q[l as usize])
+    }
+    /// "1:4": one bought against four sold.
+    pub fn ratio(&self, g: usize) -> String {
+        format!("{}:{}", self.leg(g as u8, 1), self.leg(g as u8, 0))
+    }
     pub fn text(&self, f: Field) -> String {
         match f {
             Script => self.script.clone(),
@@ -104,7 +116,7 @@ impl Sheet {
             End => self.end.to_string(),
             Step => self.step.to_string(),
             Diff => self.diff.to_string(),
-            Qty(g, l) => self.qty[g as usize][l as usize].to_string(),
+            Qty(g, l) => self.leg(g, l).to_string(),
         }
     }
 
@@ -126,7 +138,11 @@ impl Sheet {
             (End, Val::Num(n)) => self.end = n,
             (Step, Val::Num(n)) => self.step = n,
             (Diff, Val::Num(n)) => self.diff = n,
-            (Qty(g, l), Val::Num(n)) => self.qty[g as usize][l as usize] = n,
+            (Qty(g, l), Val::Num(n)) => {
+                if let Some(q) = self.qty.get_mut(g as usize) {
+                    q[l as usize] = n;
+                }
+            }
             _ => {}
         }
     }
@@ -162,7 +178,7 @@ impl Sheet {
                 nums(v)
             }
             Qty(g, l) => {
-                let now = self.qty[g as usize][l as usize];
+                let now = self.leg(g, l);
                 let mut v: Vec<i32> = (1..=10).collect();
                 if now > 10 {
                     v.push(now);
@@ -222,6 +238,13 @@ impl Sheet {
         }
     }
 
+    /// The same without expiries that are over: `live` is the first day that still trades.
+    pub fn offer(&self, f: Field, typed: Option<&str>, today: i64, live: i64) -> Vec<Choice> {
+        let mut v = self.choices(f, typed, today);
+        v.retain(|c| !matches!(c.val, Val::Day(d) if d < live));
+        v
+    }
+
     /// The value when the typed text is complete by itself; used when the user clicks away.
     pub fn complete(&self, f: Field, typed: &str, today: i64) -> Option<Val> {
         let q = typed.trim().to_uppercase();
@@ -256,11 +279,26 @@ pub fn known(script: &str) -> bool {
     SCRIPTS.iter().any(|s| s.0 == script)
 }
 
+/// A typed ratio: 1:4, 4:1, 1/4 or only 4 all mean one bought against four sold; the larger number is the one sold.
+pub fn ratio(t: &str) -> Option<[i32; 2]> {
+    let v: Option<Vec<i32>> = t
+        .split([':', '/', '-', ' '])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse().ok().filter(|n| (1..=9999).contains(n)))
+        .collect();
+    match v?[..] {
+        [n] => Some([n, 1]),
+        [a, b] => Some([a.max(b), a.min(b)]),
+        _ => None,
+    }
+}
+
 /// What to tell the user when nothing fits.
 pub fn help(f: Field) -> &'static str {
     match f {
         Script => "Type at least 2 letters",
-        Expiry => "Type a date like 29-12-26",
+        Expiry => "Type a date to come, as 29-12-26",
         Kind => "Type PE or CE",
         Qty(..) => "Type 1 to 9999",
         _ => "Type a number above 0",
@@ -283,6 +321,9 @@ pub fn civil(n: i64) -> (i64, i64, i64) {
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
+}
+pub fn weekend(n: i64) -> bool {
+    weekday(n) > 4
 }
 /// 0 = Monday.
 fn weekday(n: i64) -> i64 {
@@ -444,6 +485,17 @@ mod tests {
         }
         assert_eq!(first(Expiry, "31-02-27"), None);
         assert_eq!(first(Expiry, "5 jan"), Some(Val::Day(days(2027, 1, 5))));
+    }
+    #[test]
+    fn ratios_in_many_forms() {
+        for t in ["1:4", "4:1", "4", " 1 : 4 ", "1/4", "1-4", "1 4"] {
+            assert_eq!(ratio(t), Some([4, 1]), "{t}");
+        }
+        assert_eq!((ratio("2:3"), ratio("1:225")), (Some([3, 2]), Some([225, 1])));
+        for t in ["", ":", "0", "1:0", "a", "1:2:3", "1:10000", "1.5"] {
+            assert_eq!(ratio(t), None, "{t}");
+        }
+        assert_eq!(Sheet::picture().ratio(1), "1:3");
     }
     #[test]
     fn numbers_and_limits() {

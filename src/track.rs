@@ -93,6 +93,11 @@ impl Reads {
     pub fn is_whole(&self, s: u16) -> bool {
         self.whole.get() & 1 << s.min(127) != 0
     }
+    #[cfg(test)]
+    pub fn size(&self) -> usize {
+        let lists = self.cells.values().chain(self.tables.values()).map(Vec::len).sum::<usize>();
+        lists + self.ranges.values().map(Vec::len).sum::<usize>()
+    }
     pub fn clear(&mut self) {
         *self = Self::default();
     }

@@ -94,6 +94,39 @@ impl Book {
             self.touched(&dirty, &[]);
         }
     }
+    /// Containers whose expiry is over go on to the next one, and so do days the user chose in Sheet3. Not a step to
+    /// undo. `hold` is a container whose box is open. True when anything changed.
+    pub fn renew(&mut self, live: i64, hold: Option<usize>) -> bool {
+        let mut any = false;
+        for i in (0..self.blocks.len()).filter(|i| Some(*i) != hold) {
+            let s = &self.blocks[i];
+            // A day worked out from the weekday gives way to the exchange's own list as soon as that is there.
+            let guess = self.guess[i].as_ref().is_some_and(|g| *g == (s.script.clone(), s.expiry));
+            if s.expiry >= live && !guess {
+                continue;
+            }
+            let list = expiries(&s.script, live);
+            let Some(&first) = list.first().filter(|_| s.expiry < live || !list.contains(&s.expiry)) else { continue };
+            self.guess[i] = Some((s.script.clone(), first));
+            self.blocks[i].expiry = first;
+            self.block(i);
+            any = true;
+        }
+        let mut old = vec![];
+        for (s, t) in self.tabs.iter().enumerate().filter(|(_, t)| t.chain) {
+            for (c, r) in t.edits.keys().filter(|k| k.0 == DAY) {
+                let a = Addr { s: s as u16, c: *c, r: *r };
+                if self.option(a).is_some() && self.day(a).is_some_and(|d| d < live) {
+                    old.push((a, None));
+                }
+            }
+        }
+        if !old.is_empty() {
+            self.swap(Step::Cells(old));
+            any = true;
+        }
+        any
+    }
     /// Script and whether it is a put, when this row of Sheet3 holds an option.
     pub fn option(&self, a: Addr) -> Option<(String, bool)> {
         let word = |c| self.text(Addr { c, ..a }).trim_start_matches('\'').trim().to_uppercase();
@@ -163,7 +196,7 @@ impl State {
         };
         let now = self.book.day(a);
         let mut v = vec![item(head, "", Cmd::Nothing).on(false)];
-        v.extend(expiries(&script, self.today).into_iter().enumerate().map(|(i, d)| {
+        v.extend(expiries(&script, self.live).into_iter().enumerate().map(|(i, d)| {
             let i1 = item(crate::sheet::date(d), &crate::sheet::until(d, self.today), Cmd::Day(d)).tick(now == Some(d));
             if i == 0 { i1.line() } else { i1 }
         }));
@@ -194,7 +227,7 @@ impl State {
             return None;
         }
         let ((script, _), day) = (self.book.option(a)?, self.book.day(a)?);
-        if day < self.today {
+        if day < self.live {
             return Some("This expiry has passed: click it to choose another".into());
         }
         self.feed_note(&script, day).map(|n| n.0)
